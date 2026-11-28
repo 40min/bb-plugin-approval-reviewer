@@ -1,0 +1,492 @@
+// Approval Reviewer — decides agents' approval requests the way Claude Code and
+// Codex Auto do, for providers that have no Auto of their own (or, opt-in, for
+// what a provider's own Auto still escalates).
+//
+// Flow: bb commits a pending approval → `interaction.pending` → rules, then a
+// headless model → resolve it through the same SDK path as the Allow/Deny
+// buttons. "ask" (or any failure) leaves the card to the user. A denial is
+// explained to the agent with a steer message, because bb's deny carries no
+// reason. Every decision is kept in the thread's plugin metadata for the
+// context-row segment, the CLI and the skill.
+import { execFile } from "node:child_process";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
+import { z } from "zod";
+import {
+  applyRules,
+  buildReviewerPrompt,
+  parseProviderOverrides,
+  parseRules,
+  parseVerdict,
+  reviewerActive,
+  summarizeApproval,
+  type Decision,
+  type DefaultScope,
+  type PermissionMode,
+  type RequestSummary,
+  type ThreadOverride,
+} from "./core.ts";
+
+const PLUGIN_ID = "approval-reviewer";
+const CHANGED = "approval-reviewer:changed";
+const RECENT_LIMIT = 20;
+const USER_REQUEST_LIMIT = 4000;
+
+const recordSchema = z.object({
+  at: z.number(),
+  interactionId: z.string(),
+  decision: z.enum(["allow", "deny", "ask"]),
+  by: z.enum(["rule", "model", "error"]),
+  headline: z.string(),
+  reason: z.string(),
+});
+export type ReviewRecord = z.infer<typeof recordSchema>;
+
+const countsSchema = z.object({ allow: z.number(), deny: z.number(), ask: z.number() });
+const reviewingSchema = z.object({ headline: z.string(), startedAt: z.number() });
+
+const threadStateSchema = z.object({
+  active: z.boolean(),
+  why: z.string(),
+  override: z.enum(["on", "off"]).nullable(),
+  permissionMode: z.enum(["accept-edits", "auto", "full"]).nullable(),
+  reviewing: reviewingSchema.nullable(),
+  counts: countsSchema,
+  recent: z.array(recordSchema),
+});
+export type ThreadReviewState = z.infer<typeof threadStateSchema>;
+
+export const rpcContract = defineRpcContract({
+  thread_state: {
+    input: z.object({ threadId: z.string().min(1) }),
+    output: threadStateSchema,
+  },
+  set_override: {
+    input: z.object({ threadId: z.string().min(1), mode: z.enum(["on", "off", "default"]) }),
+    output: threadStateSchema,
+  },
+});
+
+const storedSchema = z
+  .object({
+    override: z.enum(["on", "off"]).optional(),
+    reviewing: reviewingSchema.nullable().optional(),
+    counts: countsSchema.optional(),
+    recent: z.array(recordSchema).optional(),
+  })
+  .passthrough();
+type Stored = z.infer<typeof storedSchema>;
+
+type Reviewer = "agy" | "claude" | "codex";
+
+/** Fixed argv per CLI; the prompt goes on stdin (or as agy's -p value). Never a shell. */
+function reviewerInvocation(reviewer: Reviewer, model: string, prompt: string, timeoutSeconds: number) {
+  switch (reviewer) {
+    case "agy":
+      return {
+        command: "agy",
+        args: ["-p", prompt, "--mode", "plan", "--print-timeout", `${timeoutSeconds}s`, ...(model ? ["--model", model] : [])],
+        stdin: null,
+      };
+    case "claude":
+      return {
+        command: "claude",
+        args: ["-p", "--tools", "", "--no-session-persistence", "--output-format", "text", ...(model ? ["--model", model] : [])],
+        stdin: prompt,
+      };
+    case "codex":
+      return {
+        command: "codex",
+        args: ["exec", "--skip-git-repo-check", "--ephemeral", "-s", "read-only", ...(model ? ["-m", model] : []), "-"],
+        stdin: prompt,
+      };
+  }
+}
+
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+export default async function plugin(bb: BbPluginApi) {
+  const settings = bb.settings.define({
+    defaultScope: {
+      type: "select",
+      label: "Review by default",
+      description:
+        "Which threads the reviewer handles when neither the thread nor its provider says otherwise. Threads in Full access are never reviewed; threads in a provider's own Auto follow the next setting.",
+      options: ["providers-without-auto", "all", "none"],
+      experimental_optionLabels: {
+        "providers-without-auto": "Providers without their own Auto",
+        all: "Every provider (in Accept edits)",
+        none: "None: only threads I turn on",
+      },
+      default: "providers-without-auto",
+    },
+    reviewNativeAutoEscalations: {
+      type: "boolean",
+      label: "Also review what a provider's own Auto escalates",
+      description:
+        "In Auto, Antigravity, Claude Code and Codex decide themselves and only ask you about the risky rest. Turn on to let the reviewer handle that rest too.",
+      default: false,
+    },
+    providerOverrides: {
+      type: "string",
+      label: "Per-provider overrides",
+      description: "One `providerId=on` or `providerId=off` per line, e.g. `antigravity-plus=on`. Beats the default; a thread's own switch beats this.",
+      experimental_multiline: true,
+      default: "",
+    },
+    allowRules: {
+      type: "string",
+      label: "Always allow",
+      description:
+        "One rule per line: command(git status), tool(read_*), mcp(github/*), file(/tmp/*). `*` is a wildcard. A command chained with && ; | is allowed only if every part is.",
+      experimental_multiline: true,
+      default: "command(git status)\ncommand(git diff)\ncommand(git log)\ncommand(ls)\nmcp(bb-bridge/*)",
+    },
+    denyRules: {
+      type: "string",
+      label: "Always deny",
+      description: "Same syntax. Deny beats allow and the model; any part of a chained command matching denies it.",
+      experimental_multiline: true,
+      default: "command(sudo)\ncommand(rm -rf /)\ncommand(git push --force)\ncommand(git push -f)",
+    },
+    reviewer: {
+      type: "select",
+      label: "Reviewer model CLI",
+      description:
+        "Headless CLI on the BB server machine that judges requests no rule covers. It must be signed in there. Off leaves those requests to you.",
+      options: ["agy", "claude", "codex", "off"],
+      experimental_optionLabels: {
+        agy: "Antigravity (agy -p)",
+        claude: "Claude Code (claude -p)",
+        codex: "Codex (codex exec)",
+        off: "Off: rules only",
+      },
+      default: "agy",
+    },
+    reviewerModel: {
+      type: "string",
+      label: "Reviewer model",
+      description: "Model id for that CLI, e.g. gemini-3.8-flash, claude-haiku-5-5. Empty uses the CLI's default.",
+      default: "gemini-3.8-flash",
+    },
+    timeoutSeconds: {
+      type: "number",
+      label: "Reviewer timeout (seconds)",
+      description: "After this the request is left to you.",
+      experimental_schema: z.number().int().min(10).max(300),
+      default: 60,
+    },
+  });
+
+  const inFlight = new Set<string>();
+  let providerCache: { at: number; autoProviders: Set<string> } | null = null;
+
+  async function providersWithAuto(): Promise<Set<string>> {
+    if (providerCache && Date.now() - providerCache.at < 60_000) return providerCache.autoProviders;
+    const autoProviders = new Set<string>();
+    for (const provider of await bb.sdk.providers.list()) {
+      const modes = (provider as { capabilities?: { permissionModes?: readonly string[] } }).capabilities?.permissionModes;
+      if (modes?.includes("auto")) autoProviders.add(provider.id);
+    }
+    providerCache = { at: Date.now(), autoProviders };
+    return autoProviders;
+  }
+
+  async function readStored(threadId: string): Promise<Stored> {
+    try {
+      const parsed = storedSchema.safeParse(await bb.sdk.threads.getPluginMetadata({ threadId, pluginId: PLUGIN_ID }));
+      return parsed.success ? parsed.data : {};
+    } catch {
+      return {};
+    }
+  }
+
+  async function writeStored(threadId: string, set: Record<string, unknown>, remove: string[] = []) {
+    await bb.sdk.threads.updatePluginMetadata({
+      threadId,
+      pluginId: PLUGIN_ID,
+      set: JSON.parse(JSON.stringify(set)),
+      ...(remove.length ? { remove } : {}),
+    });
+    bb.realtime.publish(CHANGED, { threadId });
+  }
+
+  /** The thread's current permission mode and the latest request the user typed. */
+  async function latestUserTurn(threadId: string): Promise<{ permissionMode: PermissionMode | null; text: string | null }> {
+    try {
+      const rows = await bb.sdk.threads.events.list({
+        threadId,
+        types: ["client/turn/requested"],
+        order: "desc",
+        limit: "20",
+      });
+      let permissionMode: PermissionMode | null = null;
+      for (const row of rows) {
+        const data = row.data as Record<string, unknown>;
+        const mode = (data.execution as { permissionMode?: unknown } | undefined)?.permissionMode;
+        if (permissionMode === null && (mode === "accept-edits" || mode === "auto" || mode === "full")) permissionMode = mode;
+        if (data.initiator !== "user") continue;
+        const input = Array.isArray(data.input) ? (data.input as unknown[]) : [];
+        const text = input
+          .map((item) => {
+            const part = item as { type?: unknown; text?: unknown };
+            return part.type === "text" && typeof part.text === "string" ? part.text : "";
+          })
+          .join("\n")
+          .trim();
+        return { permissionMode, text: text ? text.slice(-USER_REQUEST_LIMIT) : null };
+      }
+      return { permissionMode, text: null };
+    } catch (error) {
+      bb.log.warn(`could not read ${threadId}'s turns: ${errorText(error)}`);
+      return { permissionMode: null, text: null };
+    }
+  }
+
+  async function scopeFor(threadId: string, providerId: string, permissionMode: PermissionMode | null) {
+    const config = await settings.get();
+    const stored = await readStored(threadId);
+    const verdict = reviewerActive({
+      permissionMode,
+      providerId,
+      providerHasAuto: (await providersWithAuto()).has(providerId),
+      threadOverride: stored.override ?? null,
+      providerOverride: parseProviderOverrides(config.providerOverrides).get(providerId) ?? null,
+      defaultScope: config.defaultScope as DefaultScope,
+      reviewNativeAutoEscalations: config.reviewNativeAutoEscalations,
+    });
+    return { ...verdict, stored };
+  }
+
+  async function threadState(threadId: string): Promise<ThreadReviewState> {
+    const found = await bb.sdk.threads.get({ threadId });
+    const providerId = found.providerId;
+    const { permissionMode } = await latestUserTurn(threadId);
+    const scope = await scopeFor(threadId, providerId, permissionMode);
+    return {
+      active: scope.active,
+      why: scope.why,
+      override: scope.stored.override ?? null,
+      permissionMode,
+      reviewing: scope.stored.reviewing ?? null,
+      counts: scope.stored.counts ?? { allow: 0, deny: 0, ask: 0 },
+      recent: scope.stored.recent ?? [],
+    };
+  }
+
+  async function setOverride(threadId: string, mode: "on" | "off" | "default") {
+    if (mode === "default") await writeStored(threadId, {}, ["override"]);
+    else await writeStored(threadId, { override: mode satisfies ThreadOverride });
+    return threadState(threadId);
+  }
+
+  function runReviewer(reviewer: Reviewer, model: string, prompt: string, timeoutSeconds: number): Promise<string> {
+    const invocation = reviewerInvocation(reviewer, model, prompt, timeoutSeconds);
+    const cwd = mkdtempSync(join(tmpdir(), "bb-approval-reviewer-"));
+    return new Promise((resolve, reject) => {
+      const child = execFile(
+        invocation.command,
+        invocation.args,
+        { cwd, timeout: (timeoutSeconds + 5) * 1000, maxBuffer: 1024 * 1024 },
+        (error, stdout, stderr) => {
+          if (error) reject(new Error(`${invocation.command} failed: ${error.message.split("\n")[0]}${stderr ? ` — ${stderr.trim().slice(-300)}` : ""}`));
+          else resolve(stdout);
+        },
+      );
+      child.stdin?.end(invocation.stdin ?? undefined);
+    });
+  }
+
+  async function decide(
+    request: RequestSummary,
+    context: { providerId: string; threadTitle: string | null; userRequest: string | null },
+  ): Promise<{ decision: Decision; by: ReviewRecord["by"]; reason: string }> {
+    const config = await settings.get();
+    const allow = parseRules(config.allowRules);
+    const deny = parseRules(config.denyRules);
+    for (const bad of [...allow.errors, ...deny.errors]) bb.log.warn(`ignoring unparseable rule: ${bad}`);
+    const ruled = applyRules(request, allow.rules, deny.rules);
+    if (ruled) return { decision: ruled.decision, by: "rule", reason: `Matches rule ${ruled.rule.source}` };
+    if (config.reviewer === "off") return { decision: "ask", by: "rule", reason: "No rule covers it and the model reviewer is off." };
+    const prompt = buildReviewerPrompt(request, { ...context, cwd: request.cwd });
+    try {
+      const output = await runReviewer(config.reviewer as Reviewer, config.reviewerModel.trim(), prompt, config.timeoutSeconds);
+      return { ...parseVerdict(output), by: "model" };
+    } catch (error) {
+      bb.log.warn(`reviewer failed: ${errorText(error)}`);
+      return { decision: "ask", by: "error", reason: errorText(error).slice(0, 300) };
+    }
+  }
+
+  async function record(threadId: string, entry: ReviewRecord) {
+    const stored = await readStored(threadId);
+    const counts = { ...(stored.counts ?? { allow: 0, deny: 0, ask: 0 }) };
+    counts[entry.decision] += 1;
+    await writeStored(threadId, {
+      counts,
+      recent: [entry, ...(stored.recent ?? [])].slice(0, RECENT_LIMIT),
+      reviewing: null,
+    });
+  }
+
+  async function review(
+    thread: { id: string; providerId: string; title: string | null },
+    interaction: { id: string; status: string; payload: unknown },
+  ) {
+    if (interaction.status !== "pending") return;
+    const request = summarizeApproval(interaction.payload);
+    if (!request) return;
+    const payload = interaction.payload as { availableDecisions?: readonly string[]; subject?: { kind?: string; permissions?: unknown } };
+    const available = payload.availableDecisions ?? [];
+
+    const turn = await latestUserTurn(thread.id);
+    const scope = await scopeFor(thread.id, thread.providerId, turn.permissionMode);
+    if (!scope.active) return;
+
+    const headline = request.headline.slice(0, 300);
+    await writeStored(thread.id, { reviewing: { headline, startedAt: Date.now() } });
+    const verdict = await decide(request, { providerId: thread.providerId, threadTitle: thread.title, userRequest: turn.text });
+
+    let decision = verdict.decision;
+    if (decision === "allow" && !available.includes("allow_once")) decision = "ask";
+    if (decision === "deny" && !available.includes("deny")) decision = "ask";
+    const entry: ReviewRecord = {
+      at: Date.now(),
+      interactionId: interaction.id,
+      decision,
+      by: verdict.by,
+      headline,
+      reason: decision === verdict.decision ? verdict.reason : `${verdict.reason} (the agent offered no matching option)`,
+    };
+
+    if (decision !== "ask") {
+      const resolution =
+        decision === "allow"
+          ? {
+              decision: "allow_once" as const,
+              grantedPermissions:
+                payload.subject?.kind === "permission_grant"
+                  ? (payload.subject.permissions as { network: { enabled: boolean | null } | null; fileSystem: { read: string[]; write: string[] } | null })
+                  : null,
+            }
+          : { decision: "deny" as const };
+      try {
+        await bb.sdk.threads.interactions.resolve({ threadId: thread.id, interactionId: interaction.id, resolution });
+      } catch (error) {
+        bb.log.info(`interaction ${interaction.id} was settled elsewhere: ${errorText(error)}`);
+        await writeStored(thread.id, { reviewing: null });
+        return;
+      }
+    }
+    await record(thread.id, entry);
+
+    if (decision === "deny") {
+      const text = [
+        `Approval Reviewer denied: ${request.headline.slice(0, 500)}`,
+        `Reason: ${entry.reason}`,
+        "Do not retry the same action. Choose a safer way to reach the goal, or stop and ask the user to approve or run it themselves.",
+      ].join("\n");
+      try {
+        await bb.sdk.threads.send({ threadId: thread.id, mode: "steer-if-active", input: [{ type: "text", text, mentions: [] }] });
+      } catch (error) {
+        bb.log.warn(`could not tell the agent about the denial: ${errorText(error)}`);
+      }
+    }
+  }
+
+  bb.events.on("interaction.pending", async ({ thread, interaction }) => {
+    const key = `${thread.id}:${interaction.id}`;
+    if (inFlight.has(key)) return;
+    inFlight.add(key);
+    try {
+      await review(
+        { id: thread.id, providerId: thread.providerId, title: thread.title ?? null },
+        { id: interaction.id, status: interaction.status, payload: interaction.payload },
+      );
+    } catch (error) {
+      bb.log.error(`review failed for ${key}: ${error instanceof Error ? (error.stack ?? error.message) : String(error)}`);
+      await writeStored(thread.id, { reviewing: null }).catch(() => {});
+    } finally {
+      inFlight.delete(key);
+    }
+  });
+
+  bb.rpc.register(rpcContract, {
+    thread_state: ({ threadId }) => threadState(threadId),
+    set_override: ({ threadId, mode }) => setOverride(threadId, mode),
+  });
+
+  const usage = [
+    "Usage:",
+    "  bb approval-reviewer status [--thread <id>] [--json]   Whether the reviewer is active here, why, and its recent decisions",
+    "  bb approval-reviewer on|off|default [--thread <id>]    Turn it on or off for one thread, or follow the defaults",
+    '  bb approval-reviewer check "<command>"                 Which rule, if any, decides a command',
+    "Without --thread the current thread (BB_THREAD_ID) is used.",
+  ].join("\n");
+
+  function formatState(state: ThreadReviewState): string {
+    const lines = [
+      `Reviewer: ${state.active ? "active" : "inactive"} (${state.why})`,
+      `Permission mode: ${state.permissionMode ?? "unknown"}; thread switch: ${state.override ?? "default"}`,
+      `Decisions: ${state.counts.allow} allowed, ${state.counts.deny} denied, ${state.counts.ask} left to the user`,
+    ];
+    if (state.reviewing) lines.push(`Reviewing now: ${state.reviewing.headline}`);
+    for (const entry of state.recent.slice(0, 10)) {
+      lines.push(`  ${new Date(entry.at).toISOString()}  ${entry.decision.padEnd(5)} by ${entry.by.padEnd(5)}  ${entry.headline}  — ${entry.reason}`);
+    }
+    return lines.join("\n");
+  }
+
+  bb.cli.register({
+    name: "approval-reviewer",
+    summary: "Automatic reviewer for agents' approval requests",
+    commands: [
+      { name: "status", summary: "Whether the reviewer is active for a thread, and its recent decisions", usage: "bb approval-reviewer status [--thread <id>] [--json]" },
+      { name: "on", summary: "Review this thread's approvals", usage: "bb approval-reviewer on [--thread <id>]" },
+      { name: "off", summary: "Leave this thread's approvals to the user", usage: "bb approval-reviewer off [--thread <id>]" },
+      { name: "default", summary: "Follow the plugin defaults for this thread", usage: "bb approval-reviewer default [--thread <id>]" },
+      { name: "check", summary: "Which rule decides a command", usage: 'bb approval-reviewer check "<command>"' },
+    ],
+    async run(argv, ctx) {
+      const json = argv.includes("--json");
+      const args = argv.filter((arg) => arg !== "--json");
+      const threadFlag = args.indexOf("--thread");
+      const threadId = threadFlag >= 0 ? args[threadFlag + 1] : ctx.threadId;
+      const rest = threadFlag >= 0 ? args.filter((_, index) => index !== threadFlag && index !== threadFlag + 1) : args;
+      const [command, ...operands] = rest;
+      const out = (value: unknown, text: string) => ({ exitCode: 0, stdout: json ? JSON.stringify(value) : text });
+      switch (command) {
+        case undefined:
+        case "help":
+        case "--help":
+          return { exitCode: 0, stdout: usage };
+        case "check": {
+          const line = operands.join(" ").trim();
+          if (!line) break;
+          const config = await settings.get();
+          const result = applyRules(
+            { kind: "command", headline: line, command: line, cwd: null, tool: null, paths: [], network: false, details: [] },
+            parseRules(config.allowRules).rules,
+            parseRules(config.denyRules).rules,
+          );
+          return out(result, result ? `${result.decision} by ${result.rule.source}` : "No rule matches; the model reviewer decides.");
+        }
+        case "status":
+        case "on":
+        case "off":
+        case "default": {
+          if (!threadId) return { exitCode: 1, stderr: "No thread: pass --thread <id> or run inside a bb thread." };
+          const state = command === "status" ? await threadState(threadId) : await setOverride(threadId, command);
+          return out(state, formatState(state));
+        }
+      }
+      return { exitCode: 1, stderr: usage };
+    },
+  });
+
+  bb.log.info("approval reviewer loaded");
+}

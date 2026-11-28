@@ -1,0 +1,50 @@
+---
+name: approval-reviewer
+description: Check or switch the Approval Reviewer, which approves or denies agents' permission requests automatically in threads whose provider has no Auto mode. Use when asked whether approvals in a thread are reviewed automatically, why a request was allowed or denied by the reviewer, or to turn the reviewer on or off for a thread.
+---
+
+# Approval Reviewer
+
+The Approval Reviewer plugin settles agents' approval requests (commands,
+file writes, tool and MCP calls, permission grants) the way Claude Code and
+Codex Auto do: safe routine work is allowed, destructive or unrequested work
+is denied with a reason sent to the agent, and anything unclear stays with the
+user as a normal approval card. Plan approvals and questions always stay with
+the user.
+
+## When it is active
+
+- Full access: never (nothing asks).
+- A provider's own Auto (Antigravity, Claude Code, Codex): the provider decides;
+  the reviewer only handles what that Auto escalates if the user turned on
+  "Also review what a provider's own Auto escalates".
+- Otherwise, in order: the thread's switch, a per-provider override, then the
+  default. The default reviews providers that have no Auto of their own.
+
+## Commands
+
+```sh
+bb approval-reviewer status [--thread <id>] [--json]   # active?, why, recent decisions
+bb approval-reviewer on|off|default [--thread <id>]    # per-thread switch
+bb approval-reviewer check "<command>"                 # which rule decides a command
+```
+
+Without `--thread` the current thread (`BB_THREAD_ID`) is used.
+
+## How it decides
+
+1. Deny rules, then allow rules from the plugin settings. Rules are
+   `command(<prefix>)`, `tool(<glob>)`, `mcp(<server>/<tool glob>)`,
+   `file(<path glob>)`. A chained command is allowed only if every part is
+   allowed and denied if any part is denied; commands that hide execution
+   (`$(...)`, backticks, `eval`) only match an exact rule.
+2. Otherwise a headless model CLI on the BB server machine (`agy -p` by
+   default; `claude -p` or `codex exec` selectable) judges the request against
+   the user's latest message. It must be signed in on that machine.
+3. A timeout, error or unreadable answer leaves the request to the user.
+
+## If you are an agent and your request was denied
+
+The reviewer sends you a message starting with "Approval Reviewer denied".
+Do not retry the same action. Pick a safer approach, or stop and ask the user
+to approve or run it.

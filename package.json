@@ -68,8 +68,10 @@
       "agents-and-providers"
     ],
     "screenshots": [
-      "./screenshots/thread-segment.png",
-      "./screenshots/settings.png"
+      "./screenshots/decisions.png",
+      "./screenshots/checking.png",
+      "./screenshots/reviewer-options.png",
+      "./screenshots/reviewer-model-picker.png"
     ]
   },
   "repository": {

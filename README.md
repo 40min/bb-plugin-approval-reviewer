@@ -35,6 +35,15 @@ reviewer settles it the way Claude Code and Codex Auto do:
    If you already allowed the very same request in this thread, it is allowed
    again without asking the model. The instructions that tell the model when
    to allow, deny or ask are editable in settings.
+   The reviewer thread stays warm for the next request from the same thread
+   (replaced every 20 requests or when you change the model), so after the
+   first review a decision takes about 3–5 s instead of 8–16 s.
+   **Optional fast pre-screen.** A decision model (TypeSafe Jev, Perplexity
+   Decider, SubQ Snap or any Jev-compatible endpoint, with your API key)
+   answers in about 0.1–2 s whether a request needs a person. When it is
+   confident the request is safe, the request is allowed right away;
+   otherwise the reviewer model decides as above. It never denies, and it is
+   skipped for "Deny unless I ask" actions.
 3. **You.** Anything the reviewer does not settle (no verdict, timeout, error,
    or "ask") stays a normal approval card.
 

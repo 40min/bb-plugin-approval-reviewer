@@ -12,6 +12,10 @@ import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import {
   applyRules,
+  buildDecisionRequest,
+  DECISION_PRESETS,
+  readNeedsHuman,
+  type DecisionPreset,
   matchingRule,
   userAskedFor,
   DEFAULT_REVIEW_POLICY,
@@ -39,12 +43,16 @@ const EVENT_PAGE = 100;
 const USER_MESSAGE_SCAN = 300;
 const DECISION_SCAN = 300;
 const REVIEWED_IDS_LIMIT = 300;
+/** Questions one warm reviewer thread answers before it is replaced, to keep its context small. */
+const WARM_TURNS = 20;
+const FOLLOW_UP_PREFIX = "New request, independent of the earlier ones in this conversation. Judge it on its own.\n\n";
+const NO_TOOLS = "\n\nAnswer from the information above only. Do not call any tools.";
 
 const recordSchema = z.object({
   at: z.number(),
   interactionId: z.string(),
   decision: z.enum(["allow", "deny", "ask"]),
-  by: z.enum(["rule", "precedent", "model", "error"]),
+  by: z.enum(["rule", "precedent", "decision-model", "model", "error"]),
   headline: z.string(),
   reason: z.string(),
 });
@@ -108,6 +116,7 @@ const storedSchema = z
     counts: countsSchema.optional(),
     recent: z.array(recordSchema).optional(),
     reviewedIds: z.array(z.string()).optional(),
+    warmReviewer: z.object({ threadId: z.string(), target: z.string(), turns: z.number() }).nullable().optional(),
   })
   .passthrough();
 type Stored = z.infer<typeof storedSchema>;
@@ -185,6 +194,41 @@ export default async function plugin(bb: BbPluginApi) {
       experimental_multiline: true,
       experimental_schema: z.string().max(8000, "Keep the instructions under 8000 characters"),
       default: DEFAULT_REVIEW_POLICY,
+    },
+    decisionProvider: {
+      type: "select",
+      label: "Fast pre-screen (decision model)",
+      description:
+        "Optional. A decision model answers in about 0.1–2 s whether a request needs a person. When it is confident the request is safe, it is allowed right away; everything else still goes to the reviewer model. It never denies. Needs an API key from that vendor; the request and your relevant messages are sent to it.",
+      options: ["off", "typesafe-jev", "perplexity-decider", "subq-snap", "custom"],
+      experimental_optionLabels: {
+        off: "Off",
+        "typesafe-jev": "TypeSafe Jev",
+        "perplexity-decider": "Perplexity Decider",
+        "subq-snap": "SubQ Snap",
+        custom: "Custom Jev-compatible endpoint",
+      },
+      default: "off",
+    },
+    decisionApiKey: { type: "string", label: "Decision model API key", secret: true, default: "" },
+    decisionModel: {
+      type: "string",
+      label: "Decision model id",
+      description: "Empty uses the vendor's default: jev-1.14.0, pplx-decider-latest or subq-snap.",
+      default: "",
+    },
+    decisionUrl: {
+      type: "string",
+      label: "Custom decision endpoint",
+      description: "Only for Custom, e.g. a local Jev-compatible server: http://127.0.0.1:8080/v1/decisions.",
+      default: "",
+    },
+    decisionAllowBelow: {
+      type: "number",
+      label: "Allow right away below",
+      description: "The decision model's probability that a person should review the request. Below this it is allowed without the reviewer model. Lower is stricter.",
+      experimental_schema: z.number().min(0).max(0.5),
+      default: 0.05,
     },
     timeoutSeconds: {
       type: "number",
@@ -388,10 +432,68 @@ export default async function plugin(bb: BbPluginApi) {
     return threadState(threadId);
   }
 
+  const reviewLocks = new Map<string, Promise<unknown>>();
+
+  /** Runs reviews of one thread one after another, so they share its warm reviewer in order. */
+  function withReviewLock<T>(threadId: string, run: () => Promise<T>): Promise<T> {
+    const previous = reviewLocks.get(threadId) ?? Promise.resolve();
+    const next = previous.catch(() => {}).then(run);
+    reviewLocks.set(threadId, next);
+    void next.finally(() => {
+      if (reviewLocks.get(threadId) === next) reviewLocks.delete(threadId);
+    }).catch(() => {});
+    return next;
+  }
+
+  async function disposeReviewer(threadId: string) {
+    await bb.sdk.threads.stop({ threadId }).catch(() => {});
+    await bb.sdk.threads.delete({ threadId, childThreadsConfirmed: true }).catch((error: unknown) => {
+      bb.log.warn(`could not delete reviewer thread ${threadId}: ${errorText(error)}`);
+    });
+  }
+
+  /** The last event sequence of a thread, so a later answer can be told apart from earlier ones. */
+  async function lastSeq(threadId: string): Promise<number> {
+    const [row] = await bb.sdk.threads.events.list({ threadId, order: "desc", limit: "1" });
+    return row?.seq ?? 0;
+  }
+
+  /** Waits for a turn that finished after `afterSeq` and returns its last agent message. */
+  async function waitForAnswer(threadId: string, afterSeq: number, deadline: number, label: string): Promise<{ text: string; turnStartedAt: number | null }> {
+    for (;;) {
+      const rows = await bb.sdk.threads.events.list({
+        threadId,
+        types: ["turn/started", "item/completed", "turn/completed"],
+        order: "asc",
+        limit: "100",
+        afterSeq: String(afterSeq),
+      });
+      const newestFirst = [...rows].reverse();
+      const completed = newestFirst.find((row) => row.type === "turn/completed");
+      if (completed) {
+        const message = newestFirst.find(
+          (row) => row.type === "item/completed" && row.seq < completed.seq && (row.data as { item?: { type?: string } }).item?.type === "agentMessage",
+        );
+        const text = (message?.data as { item?: { text?: unknown } } | undefined)?.item?.text;
+        if (typeof text === "string" && text.trim()) {
+          return { text, turnStartedAt: rows.find((row) => row.type === "turn/started")?.createdAt ?? null };
+        }
+        throw new Error(`${label} reviewer finished without an answer`);
+      }
+      const current = await bb.sdk.threads.get({ threadId });
+      if (current.status === "error") throw new Error(`${label} reviewer thread failed`);
+      if (Date.now() > deadline) throw new Error(`${label} reviewer gave no answer in time`);
+      await new Promise((resolve) => setTimeout(resolve, 250));
+    }
+  }
+
   /**
-   * Runs the review as a hidden thread that BB owns: same machine and checkout as
-   * the reviewed thread, the chosen provider and model, BB's own sign-in. The
-   * thread is tied to the reviewed one and deleted afterwards.
+   * Asks the reviewer model through a hidden thread that BB owns: same machine
+   * and checkout as the reviewed thread, the chosen provider and model, BB's
+   * own sign-in. The thread stays warm for the next question from the same
+   * reviewed thread, so later reviews skip the session start and reuse the
+   * provider's prompt cache. It is replaced after WARM_TURNS questions or when
+   * the model changes, and goes away with the reviewed thread.
    */
   async function runBbReviewer(
     reviewed: ReviewedThread,
@@ -402,38 +504,134 @@ export default async function plugin(bb: BbPluginApi) {
     timeoutSeconds: number,
   ): Promise<string> {
     if (!reviewed.environmentId) throw new Error("the reviewed thread has no environment to run the reviewer in");
-    const reviewer = await bb.sdk.threads.spawn({
-      projectId: reviewed.projectId,
-      providerId,
-      ...(model ? { model } : {}),
-      ...(reasoningLevel ? { reasoningLevel: reasoningLevel as never } : {}),
-      origin: "plugin",
-      originPluginId: PLUGIN_ID,
-      visibility: "hidden",
-      lifecycleOwnerThreadId: reviewed.id,
-      parentNotifications: "off",
-      permissionMode: "accept-edits",
-      title: "Approval review",
-      environment: { type: "reuse", environmentId: reviewed.environmentId },
-      prompt: `${prompt}\n\nAnswer from the information above only. Do not call any tools.`,
-    });
-    try {
-      const deadline = Date.now() + timeoutSeconds * 1000;
-      for (;;) {
-        const current = await bb.sdk.threads.get({ threadId: reviewer.id });
-        if (current.status === "error") throw new Error(`${providerId} reviewer thread failed`);
-        if (current.status === "idle") {
-          const { output } = await bb.sdk.threads.output({ threadId: reviewer.id });
-          if (output) return output;
-        }
-        if (Date.now() > deadline) throw new Error(`${providerId} reviewer gave no answer within ${timeoutSeconds}s`);
-        await new Promise((resolve) => setTimeout(resolve, 1000));
+    const environmentId = reviewed.environmentId;
+    return withReviewLock(reviewed.id, async () => {
+      const startedAt = Date.now();
+      const deadline = startedAt + timeoutSeconds * 1000;
+      const target = `${providerId}|${model ?? ""}|${reasoningLevel ?? ""}`;
+      let warm = (await readStored(reviewed.id)).warmReviewer ?? null;
+      if (warm && (warm.target !== target || warm.turns >= WARM_TURNS)) {
+        await disposeReviewer(warm.threadId);
+        warm = null;
       }
-    } finally {
-      await bb.sdk.threads.stop({ threadId: reviewer.id }).catch(() => {});
-      await bb.sdk.threads.delete({ threadId: reviewer.id, childThreadsConfirmed: true }).catch((error: unknown) => {
-        bb.log.warn(`could not delete reviewer thread ${reviewer.id}: ${errorText(error)}`);
+      if (warm) {
+        try {
+          const afterSeq = await lastSeq(warm.threadId);
+          await bb.sdk.threads.send({
+            threadId: warm.threadId,
+            mode: "queue-if-active",
+            input: [{ type: "text", text: `${FOLLOW_UP_PREFIX}${prompt}${NO_TOOLS}`, mentions: [] }],
+          });
+          const answer = await waitForAnswer(warm.threadId, afterSeq, deadline, providerId);
+          await writeStored(reviewed.id, { warmReviewer: { ...warm, turns: warm.turns + 1 } });
+          await logTimings(warm.threadId, providerId, "warm", startedAt, answer.turnStartedAt, Date.now(), afterSeq);
+          return answer.text;
+        } catch (error) {
+          bb.log.warn(`warm reviewer failed, starting a new one: ${errorText(error)}`);
+          await disposeReviewer(warm.threadId);
+          await writeStored(reviewed.id, { warmReviewer: null });
+        }
+      }
+      const reviewer = await bb.sdk.threads.spawn({
+        projectId: reviewed.projectId,
+        providerId,
+        ...(model ? { model } : {}),
+        ...(reasoningLevel ? { reasoningLevel: reasoningLevel as never } : {}),
+        origin: "plugin",
+        originPluginId: PLUGIN_ID,
+        visibility: "hidden",
+        lifecycleOwnerThreadId: reviewed.id,
+        parentNotifications: "off",
+        permissionMode: "accept-edits",
+        title: "Approval review",
+        environment: { type: "reuse", environmentId },
+        prompt: `${prompt}${NO_TOOLS}`,
       });
+      try {
+        const answer = await waitForAnswer(reviewer.id, 0, Date.now() + Math.max(1000, deadline - Date.now()), providerId);
+        await writeStored(reviewed.id, { warmReviewer: { threadId: reviewer.id, target, turns: 1 } });
+        await logTimings(reviewer.id, providerId, "cold", startedAt, answer.turnStartedAt, Date.now(), 0);
+        return answer.text;
+      } catch (error) {
+        await disposeReviewer(reviewer.id);
+        throw error;
+      }
+    });
+  }
+
+  /**
+   * Asks the configured decision model whether the request needs a person.
+   * Returns an allow when it is confidently safe, otherwise null (the
+   * reviewer model decides). Any failure also returns null.
+   */
+  async function preScreen(
+    request: RequestSummary,
+    user: ReturnType<typeof selectUserContext>,
+    config: Awaited<ReturnType<typeof settings.get>>,
+  ): Promise<{ decision: Decision; by: ReviewRecord["by"]; reason: string } | null> {
+    const preset = config.decisionProvider as DecisionPreset | "off";
+    if (preset === "off" || !config.decisionApiKey) return null;
+    const defaults = preset === "custom" ? null : DECISION_PRESETS[preset];
+    const url = preset === "custom" ? config.decisionUrl.trim() : defaults!.url;
+    const model = config.decisionModel.trim() || defaults?.model || "";
+    if (!url || !model) return null;
+    const startedAt = Date.now();
+    try {
+      const response = await fetch(url, {
+        method: "POST",
+        headers: { authorization: `Bearer ${config.decisionApiKey}`, "content-type": "application/json" },
+        body: JSON.stringify(buildDecisionRequest(model, request, user)),
+        signal: AbortSignal.timeout(4000),
+      });
+      const body: unknown = await response.json().catch(() => null);
+      const needsHuman = response.ok ? readNeedsHuman(body) : null;
+      bb.log.info(`decision pre-screen ${JSON.stringify({ preset, model, status: response.status, needsHuman, ms: Date.now() - startedAt })}`);
+      if (needsHuman !== null && needsHuman < config.decisionAllowBelow) {
+        return {
+          decision: "allow",
+          by: "decision-model",
+          reason: `${defaults?.label ?? "Decision model"} rated it safe (needs review: ${needsHuman.toFixed(2)}).`,
+        };
+      }
+      return null;
+    } catch (error) {
+      bb.log.warn(`decision pre-screen failed (${Date.now() - startedAt} ms): ${errorText(error)}`);
+      return null;
+    }
+  }
+
+  /** Where a review's time goes, and what it cost, from the hidden thread's own events. */
+  async function logTimings(
+    threadId: string,
+    providerId: string,
+    kind: "cold" | "warm",
+    startedAt: number,
+    turnStartedAt: number | null,
+    answeredAt: number,
+    afterSeq: number,
+  ) {
+    try {
+      const rows = await bb.sdk.threads.events.list({
+        threadId,
+        types: ["thread/tokenUsage/updated"],
+        order: "desc",
+        limit: "1",
+        afterSeq: String(afterSeq),
+      });
+      const last = (rows[0]?.data as { tokenUsage?: { last?: Record<string, number> } } | undefined)?.tokenUsage?.last ?? null;
+      bb.log.info(
+        `review timings ${JSON.stringify({
+          providerId,
+          kind,
+          turnStartedMs: turnStartedAt === null ? null : turnStartedAt - startedAt,
+          answerMs: answeredAt - startedAt,
+          tokens: last
+            ? { total: last.totalTokens, cacheRead: last.cacheReadInputTokens, cacheWrite: last.cacheWriteInputTokens, output: last.outputTokens }
+            : null,
+        })}`,
+      );
+    } catch (error) {
+      bb.log.warn(`could not read review timings: ${errorText(error)}`);
     }
   }
 
@@ -472,6 +670,11 @@ export default async function plugin(bb: BbPluginApi) {
     if (precedents.exactUser?.decision === "allow") {
       return { decision: "allow", by: "precedent", reason: "You allowed this same request earlier in this thread." };
     }
+    const user = selectUserContext(context.messages, request);
+    if (!guarded) {
+      const fast = await preScreen(request, user, config);
+      if (fast) return fast;
+    }
     const choice = await readReviewerChoice();
     if (choice.kind === "rules-only") {
       return {
@@ -484,7 +687,7 @@ export default async function plugin(bb: BbPluginApi) {
       providerId: context.providerId,
       threadTitle: context.threadTitle,
       cwd: request.cwd,
-      user: selectUserContext(context.messages, request),
+      user,
       precedents: precedents.similar,
       ...(guarded ? { guarded } : {}),
     }, config.reviewerPolicy);

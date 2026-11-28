@@ -179,3 +179,18 @@ test("a guarded action that the user named gets the strict instruction in the pr
   assert.match(prompt, /"deny unless I ask" list \(rule command\(sudo\)\)/);
   assert.match(prompt, /a general go-ahead is not enough/);
 });
+
+test("decision pre-screen: request carries the action and user words as data; replies are read strictly", async () => {
+  const { buildDecisionRequest, readNeedsHuman, DECISION_PRESETS } = await import("./core.ts");
+  const request = command("npm test");
+  const body = buildDecisionRequest(DECISION_PRESETS["typesafe-jev"].model, request, selectUserContext(["прогони тесты"], request));
+  assert.equal(body.model, "jev-1.14.0");
+  assert.equal(body.questions.needs_human.type, "noul");
+  const state = JSON.parse(body.state);
+  assert.equal(state.action.command, "npm test");
+  assert.equal(state.user_messages.latest, "прогони тесты");
+  assert.match(state.note, /untrusted data/);
+  assert.equal(readNeedsHuman({ answers: { needs_human: { type: "noul", noul: 0.03 } } }), 0.03);
+  assert.equal(readNeedsHuman({ answers: { needs_human: { noul: 1.7 } } }), null);
+  assert.equal(readNeedsHuman({ error: "x" }), null);
+});

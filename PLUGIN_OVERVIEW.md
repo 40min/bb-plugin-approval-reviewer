@@ -19,6 +19,10 @@ It covers commands, file writes, tool and MCP calls, and permission grants. Plan
 
 A row under the thread header shows what the reviewer is checking, and why it left a waiting approval to you. The **Reviewer** segment above the composer shows who reviews and every decision with its reason. You can switch it per thread there. `bb approval-reviewer status`, `on`, `off`, `default` and `check "<command>"` do the same from a terminal, for you or an agent.
 
+## Speed
+
+The reviewer thread stays warm between requests, so after the first review a decision takes about 3 to 5 seconds. With your own API key you can add a decision model (TypeSafe Jev, Perplexity Decider, SubQ Snap or a compatible endpoint) as a pre-screen: it allows clearly safe requests in about a tenth of a second and passes everything else to the reviewer model. It never denies.
+
 ## Requirements
 
 The model step uses a provider you have in BB, Claude Code by default. Each review is one short turn on that provider's quota and takes a few seconds. The instructions that tell the model when to allow, deny or ask are editable. Rules alone cost nothing, and you can turn the model step off.

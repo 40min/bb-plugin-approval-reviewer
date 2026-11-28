@@ -54,8 +54,8 @@ function Summary({ threadId, isExpanded, onToggle }: ExperimentalThreadContextSe
       className="inline-flex min-w-0 items-center gap-1.5 rounded px-1 text-xs text-muted-foreground hover:text-foreground"
     >
       <Icon
-        name={state.active ? "ShieldCheck" : "ShieldOff"}
-        fallback="Shield"
+        name={state.active ? "SecurityCheck" : "SquareUnlock02"}
+        fallback="Lock"
         className={cn("size-3.5 shrink-0", state.reviewing && "animate-pulse", state.active && "text-foreground")}
         aria-hidden="true"
       />
@@ -86,11 +86,11 @@ function ModeButton({ active, onClick, children }: { active: boolean; onClick: (
 }
 
 function RecordRow({ entry }: { entry: ReviewRecord }) {
-  const icon = entry.decision === "allow" ? "Check" : entry.decision === "deny" ? "X" : "CircleHelp";
+  const icon = entry.decision === "allow" ? "SecurityCheck" : entry.decision === "deny" ? "Lock" : "FileQuestion";
   const verb = entry.decision === "allow" ? "Allowed" : entry.decision === "deny" ? "Denied" : "Left to you";
   return (
     <li className="flex items-start gap-2 py-1 text-xs">
-      <Icon name={icon} fallback="Shield" className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
+      <Icon name={icon} fallback="Lock" className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
       <div className="min-w-0">
         <div className="truncate font-mono text-foreground">{entry.headline}</div>
         <div className="text-muted-foreground">

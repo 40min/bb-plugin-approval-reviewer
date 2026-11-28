@@ -8,9 +8,9 @@
   },
   "bb": {
     "name": "Approval Reviewer",
-    "description": "Approves or denies agents' permission requests automatically, the way Claude Code and Codex Auto do, for providers without an Auto mode of their own. Rules first, then a headless model; anything unclear stays with you.",
+    "description": "Lets agents on any provider run routine work without stopping for your approval, and denies destructive actions with a reason. Your allow and deny rules decide first; a second model, Claude Haiku through BB by default, judges the rest against your latest message and leaves unclear requests to you.",
     "branding": {
-      "icon": "ShieldCheck"
+      "icon": "SecurityCheck"
     },
     "server": "./server.ts",
     "app": "./app.tsx"

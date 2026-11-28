@@ -8,10 +8,6 @@
 // explained to the agent with a steer message, because bb's deny carries no
 // reason. Every decision is kept in the thread's plugin metadata for the
 // context-row segment, the CLI and the skill.
-import { execFile } from "node:child_process";
-import { mkdtempSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import {
@@ -31,6 +27,7 @@ import {
 
 const PLUGIN_ID = "approval-reviewer";
 const CHANGED = "approval-reviewer:changed";
+const REVIEWER_CHANGED = "approval-reviewer:reviewer";
 const RECENT_LIMIT = 20;
 const USER_REQUEST_LIMIT = 4000;
 
@@ -48,6 +45,9 @@ const countsSchema = z.object({ allow: z.number(), deny: z.number(), ask: z.numb
 const reviewingSchema = z.object({ headline: z.string(), startedAt: z.number() });
 
 const threadStateSchema = z.object({
+  reviewer: z.string(),
+  /** The reviewer's last "ask" while that approval still waits for the user. */
+  waitingOnYou: z.object({ headline: z.string(), reason: z.string() }).nullable(),
   active: z.boolean(),
   why: z.string(),
   override: z.enum(["on", "off"]).nullable(),
@@ -58,6 +58,21 @@ const threadStateSchema = z.object({
 });
 export type ThreadReviewState = z.infer<typeof threadStateSchema>;
 
+/** Who answers when no rule decides. Stored in the plugin's KV store, edited in its settings section. */
+const reviewerChoiceSchema = z.discriminatedUnion("kind", [
+  z.object({
+    kind: z.literal("model"),
+    providerId: z.string().min(1),
+    model: z.string().min(1),
+    reasoningLevel: z.string().min(1).optional(),
+  }),
+  z.object({ kind: z.literal("same-as-thread") }),
+  z.object({ kind: z.literal("rules-only") }),
+]);
+export type ReviewerChoice = z.infer<typeof reviewerChoiceSchema>;
+const DEFAULT_REVIEWER: ReviewerChoice = { kind: "model", providerId: "claude-code", model: "claude-haiku-5-5", reasoningLevel: "low" };
+const REVIEWER_KEY = "reviewer";
+
 export const rpcContract = defineRpcContract({
   thread_state: {
     input: z.object({ threadId: z.string().min(1) }),
@@ -66,6 +81,14 @@ export const rpcContract = defineRpcContract({
   set_override: {
     input: z.object({ threadId: z.string().min(1), mode: z.enum(["on", "off", "default"]) }),
     output: threadStateSchema,
+  },
+  reviewer_get: {
+    input: z.null(),
+    output: reviewerChoiceSchema,
+  },
+  reviewer_set: {
+    input: reviewerChoiceSchema,
+    output: reviewerChoiceSchema,
   },
 });
 
@@ -79,31 +102,6 @@ const storedSchema = z
   .passthrough();
 type Stored = z.infer<typeof storedSchema>;
 
-type CliReviewer = "agy-cli" | "claude-cli" | "codex-cli";
-
-/** Fixed argv per CLI; the prompt goes on stdin (or as agy's -p value). Never a shell. */
-function reviewerInvocation(reviewer: CliReviewer, model: string, prompt: string, timeoutSeconds: number) {
-  switch (reviewer) {
-    case "agy-cli":
-      return {
-        command: "agy",
-        args: ["-p", prompt, "--mode", "plan", "--print-timeout", `${timeoutSeconds}s`, ...(model ? ["--model", model] : [])],
-        stdin: null,
-      };
-    case "claude-cli":
-      return {
-        command: "claude",
-        args: ["-p", "--tools", "", "--no-session-persistence", "--output-format", "text", ...(model ? ["--model", model] : [])],
-        stdin: prompt,
-      };
-    case "codex-cli":
-      return {
-        command: "codex",
-        args: ["exec", "--skip-git-repo-check", "--ephemeral", "-s", "read-only", ...(model ? ["-m", model] : []), "-"],
-        stdin: prompt,
-      };
-  }
-}
 
 interface ReviewedThread {
   id: string;
@@ -161,33 +159,6 @@ export default async function plugin(bb: BbPluginApi) {
       experimental_multiline: true,
       default: "command(sudo)\ncommand(rm -rf /)\ncommand(git push --force)\ncommand(git push -f)",
     },
-    reviewer: {
-      type: "select",
-      label: "Reviewer",
-      description:
-        "Who judges requests no rule covers. A BB provider runs the review as a hidden, short-lived thread on the reviewed thread's machine, signed in the way BB signs in that provider (Account Pooler included). A CLI runs on the BB server machine and must be signed in there. Off leaves those requests to you.",
-      options: ["bb-provider", "claude-cli", "codex-cli", "agy-cli", "off"],
-      experimental_optionLabels: {
-        "bb-provider": "A BB provider (recommended)",
-        "claude-cli": "claude -p on the server",
-        "codex-cli": "codex exec on the server",
-        "agy-cli": "agy -p on the server",
-        off: "Off: rules only",
-      },
-      default: "bb-provider",
-    },
-    reviewerProvider: {
-      type: "string",
-      label: "Reviewer provider",
-      description: "BB provider id for the BB provider reviewer, e.g. claude-code or codex. Pick one that is not the reviewed agent's provider, so a second model checks the first.",
-      default: "claude-code",
-    },
-    reviewerModel: {
-      type: "string",
-      label: "Reviewer model",
-      description: "Model id for the reviewer, e.g. claude-haiku-5-5, claude-sonnet-5-5 or gpt-6-luna. Empty uses the provider's or CLI's default.",
-      default: "claude-haiku-5-5",
-    },
     timeoutSeconds: {
       type: "number",
       label: "Reviewer timeout (seconds)",
@@ -230,8 +201,15 @@ export default async function plugin(bb: BbPluginApi) {
     bb.realtime.publish(CHANGED, { threadId });
   }
 
-  /** The thread's current permission mode and the latest request the user typed. */
-  async function latestUserTurn(threadId: string): Promise<{ permissionMode: PermissionMode | null; text: string | null }> {
+  interface TurnFacts {
+    permissionMode: PermissionMode | null;
+    model: string | null;
+    reasoningLevel: string | null;
+    text: string | null;
+  }
+
+  /** The thread's current permission mode, model and reasoning level, and the latest request the user typed. */
+  async function latestUserTurn(threadId: string): Promise<TurnFacts> {
     try {
       const rows = await bb.sdk.threads.events.list({
         threadId,
@@ -240,10 +218,15 @@ export default async function plugin(bb: BbPluginApi) {
         limit: "20",
       });
       let permissionMode: PermissionMode | null = null;
+      let model: string | null = null;
+      let reasoningLevel: string | null = null;
       for (const row of rows) {
         const data = row.data as Record<string, unknown>;
-        const mode = (data.execution as { permissionMode?: unknown } | undefined)?.permissionMode;
+        const execution = (data.execution ?? {}) as { permissionMode?: unknown; model?: unknown; reasoningLevel?: unknown };
+        const mode = execution.permissionMode;
         if (permissionMode === null && (mode === "accept-edits" || mode === "auto" || mode === "full")) permissionMode = mode;
+        if (model === null && typeof execution.model === "string") model = execution.model;
+        if (reasoningLevel === null && typeof execution.reasoningLevel === "string") reasoningLevel = execution.reasoningLevel;
         if (data.initiator !== "user" || typeof data.originPluginId === "string") continue;
         const input = Array.isArray(data.input) ? (data.input as unknown[]) : [];
         const text = input
@@ -253,12 +236,29 @@ export default async function plugin(bb: BbPluginApi) {
           })
           .join("\n")
           .trim();
-        return { permissionMode, text: text ? text.slice(-USER_REQUEST_LIMIT) : null };
+        return { permissionMode, model, reasoningLevel, text: text ? text.slice(-USER_REQUEST_LIMIT) : null };
       }
-      return { permissionMode, text: null };
+      return { permissionMode, model, reasoningLevel, text: null };
     } catch (error) {
       bb.log.warn(`could not read ${threadId}'s turns: ${errorText(error)}`);
-      return { permissionMode: null, text: null };
+      return { permissionMode: null, model: null, reasoningLevel: null, text: null };
+    }
+  }
+
+  async function readReviewerChoice(): Promise<ReviewerChoice> {
+    const parsed = reviewerChoiceSchema.safeParse(await bb.storage.kv.get(REVIEWER_KEY));
+    return parsed.success ? parsed.data : DEFAULT_REVIEWER;
+  }
+
+  /** How the thread's segment names the reviewer. */
+  function describeReviewer(choice: ReviewerChoice, turn: TurnFacts, providerId: string): string {
+    switch (choice.kind) {
+      case "rules-only":
+        return "Rules only";
+      case "same-as-thread":
+        return `Same as this thread (${providerId}${turn.model ? ` · ${turn.model}` : ""})`;
+      case "model":
+        return `${choice.providerId} · ${choice.model}`;
     }
   }
 
@@ -280,9 +280,20 @@ export default async function plugin(bb: BbPluginApi) {
   async function threadState(threadId: string): Promise<ThreadReviewState> {
     const found = await bb.sdk.threads.get({ threadId });
     const providerId = found.providerId;
-    const { permissionMode } = await latestUserTurn(threadId);
+    const turn = await latestUserTurn(threadId);
+    const { permissionMode } = turn;
     const scope = await scopeFor(threadId, providerId, permissionMode);
+    const lastAsk = (scope.stored.recent ?? []).find((entry) => entry.decision === "ask");
+    let waitingOnYou: ThreadReviewState["waitingOnYou"] = null;
+    if (lastAsk) {
+      const interaction = await bb.sdk.threads.interactions
+        .get({ threadId, interactionId: lastAsk.interactionId })
+        .catch(() => null);
+      if (interaction?.status === "pending") waitingOnYou = { headline: lastAsk.headline, reason: lastAsk.reason };
+    }
     return {
+      reviewer: describeReviewer(await readReviewerChoice(), turn, providerId),
+      waitingOnYou,
       active: scope.active,
       why: scope.why,
       override: scope.stored.override ?? null,
@@ -299,23 +310,6 @@ export default async function plugin(bb: BbPluginApi) {
     return threadState(threadId);
   }
 
-  function runCliReviewer(reviewer: CliReviewer, model: string, prompt: string, timeoutSeconds: number): Promise<string> {
-    const invocation = reviewerInvocation(reviewer, model, prompt, timeoutSeconds);
-    const cwd = mkdtempSync(join(tmpdir(), "bb-approval-reviewer-"));
-    return new Promise((resolve, reject) => {
-      const child = execFile(
-        invocation.command,
-        invocation.args,
-        { cwd, timeout: (timeoutSeconds + 5) * 1000, maxBuffer: 1024 * 1024 },
-        (error, stdout, stderr) => {
-          if (error) reject(new Error(`${invocation.command} failed: ${error.message.split("\n")[0]}${stderr ? ` — ${stderr.trim().slice(-300)}` : ""}`));
-          else resolve(stdout);
-        },
-      );
-      child.stdin?.end(invocation.stdin ?? undefined);
-    });
-  }
-
   /**
    * Runs the review as a hidden thread that BB owns: same machine and checkout as
    * the reviewed thread, the chosen provider and model, BB's own sign-in. The
@@ -324,7 +318,8 @@ export default async function plugin(bb: BbPluginApi) {
   async function runBbReviewer(
     reviewed: ReviewedThread,
     providerId: string,
-    model: string,
+    model: string | null,
+    reasoningLevel: string | null,
     prompt: string,
     timeoutSeconds: number,
   ): Promise<string> {
@@ -333,6 +328,7 @@ export default async function plugin(bb: BbPluginApi) {
       projectId: reviewed.projectId,
       providerId,
       ...(model ? { model } : {}),
+      ...(reasoningLevel ? { reasoningLevel: reasoningLevel as never } : {}),
       origin: "plugin",
       originPluginId: PLUGIN_ID,
       visibility: "hidden",
@@ -366,7 +362,13 @@ export default async function plugin(bb: BbPluginApi) {
   async function decide(
     request: RequestSummary,
     reviewed: ReviewedThread,
-    context: { providerId: string; threadTitle: string | null; userRequest: string | null },
+    context: {
+      providerId: string;
+      threadTitle: string | null;
+      userRequest: string | null;
+      threadModel: string | null;
+      threadReasoningLevel: string | null;
+    },
   ): Promise<{ decision: Decision; by: ReviewRecord["by"]; reason: string }> {
     const config = await settings.get();
     const allow = parseRules(config.allowRules);
@@ -374,14 +376,15 @@ export default async function plugin(bb: BbPluginApi) {
     for (const bad of [...allow.errors, ...deny.errors]) bb.log.warn(`ignoring unparseable rule: ${bad}`);
     const ruled = applyRules(request, allow.rules, deny.rules);
     if (ruled) return { decision: ruled.decision, by: "rule", reason: `Matches rule ${ruled.rule.source}` };
-    if (config.reviewer === "off") return { decision: "ask", by: "rule", reason: "No rule covers it and the model reviewer is off." };
+    const choice = await readReviewerChoice();
+    if (choice.kind === "rules-only") return { decision: "ask", by: "rule", reason: "No rule covers it and the model reviewer is off." };
     const prompt = buildReviewerPrompt(request, { ...context, cwd: request.cwd });
     try {
-      const model = config.reviewerModel.trim();
-      const output =
-        config.reviewer === "bb-provider"
-          ? await runBbReviewer(reviewed, config.reviewerProvider.trim() || "claude-code", model, prompt, config.timeoutSeconds)
-          : await runCliReviewer(config.reviewer as CliReviewer, model, prompt, config.timeoutSeconds);
+      const target =
+        choice.kind === "model"
+          ? { providerId: choice.providerId, model: choice.model, reasoningLevel: choice.reasoningLevel ?? null }
+          : { providerId: reviewed.providerId, model: context.threadModel, reasoningLevel: context.threadReasoningLevel };
+      const output = await runBbReviewer(reviewed, target.providerId, target.model, target.reasoningLevel, prompt, config.timeoutSeconds);
       return { ...parseVerdict(output), by: "model" };
     } catch (error) {
       bb.log.warn(`reviewer failed: ${errorText(error)}`);
@@ -416,7 +419,13 @@ export default async function plugin(bb: BbPluginApi) {
 
     const headline = request.headline.slice(0, 300);
     await writeStored(thread.id, { reviewing: { headline, startedAt: Date.now() } });
-    const verdict = await decide(request, thread, { providerId: thread.providerId, threadTitle: thread.title, userRequest: turn.text });
+    const verdict = await decide(request, thread, {
+      providerId: thread.providerId,
+      threadTitle: thread.title,
+      userRequest: turn.text,
+      threadModel: turn.model,
+      threadReasoningLevel: turn.reasoningLevel,
+    });
 
     let decision = verdict.decision;
     if (decision === "allow" && !available.includes("allow_once")) decision = "ask";
@@ -499,6 +508,12 @@ export default async function plugin(bb: BbPluginApi) {
   bb.rpc.register(rpcContract, {
     thread_state: ({ threadId }) => threadState(threadId),
     set_override: ({ threadId, mode }) => setOverride(threadId, mode),
+    reviewer_get: () => readReviewerChoice(),
+    reviewer_set: async (choice) => {
+      await bb.storage.kv.set(REVIEWER_KEY, choice);
+      bb.realtime.publish(REVIEWER_CHANGED, choice);
+      return choice;
+    },
   });
 
   const usage = [
@@ -506,6 +521,8 @@ export default async function plugin(bb: BbPluginApi) {
     "  bb approval-reviewer status [--thread <id>] [--json]   Whether the reviewer is active here, why, and its recent decisions",
     "  bb approval-reviewer on|off|default [--thread <id>]    Turn it on or off for one thread, or follow the defaults",
     '  bb approval-reviewer check "<command>"                 Which rule, if any, decides a command',
+    "  bb approval-reviewer reviewer [<provider>/<model> [<reasoning>] | same-as-thread | rules-only]",
+    "                                                         Show or set who reviews, e.g. claude-code/claude-haiku-5-5 low",
     "Without --thread the current thread (BB_THREAD_ID) is used.",
   ].join("\n");
 
@@ -531,6 +548,11 @@ export default async function plugin(bb: BbPluginApi) {
       { name: "off", summary: "Leave this thread's approvals to the user", usage: "bb approval-reviewer off [--thread <id>]" },
       { name: "default", summary: "Follow the plugin defaults for this thread", usage: "bb approval-reviewer default [--thread <id>]" },
       { name: "check", summary: "Which rule decides a command", usage: 'bb approval-reviewer check "<command>"' },
+      {
+        name: "reviewer",
+        summary: "Show or set who reviews requests no rule decides",
+        usage: "bb approval-reviewer reviewer [<provider>/<model> [<reasoning>] | same-as-thread | rules-only]",
+      },
     ],
     async run(argv, ctx) {
       const json = argv.includes("--json");
@@ -555,6 +577,32 @@ export default async function plugin(bb: BbPluginApi) {
             parseRules(config.denyRules).rules,
           );
           return out(result, result ? `${result.decision} by ${result.rule.source}` : "No rule matches; the model reviewer decides.");
+        }
+        case "reviewer": {
+          const [target, reasoning] = operands;
+          if (target !== undefined) {
+            const slash = target.indexOf("/");
+            const next =
+              target === "same-as-thread" || target === "rules-only"
+                ? reviewerChoiceSchema.parse({ kind: target })
+                : slash > 0
+                  ? reviewerChoiceSchema.parse({
+                      kind: "model",
+                      providerId: target.slice(0, slash),
+                      model: target.slice(slash + 1),
+                      ...(reasoning ? { reasoningLevel: reasoning } : {}),
+                    })
+                  : null;
+            if (next === null) break;
+            await bb.storage.kv.set(REVIEWER_KEY, next);
+            bb.realtime.publish(REVIEWER_CHANGED, next);
+          }
+          const choice = await readReviewerChoice();
+          const text =
+            choice.kind === "model"
+              ? `${choice.providerId}/${choice.model}${choice.reasoningLevel ? ` ${choice.reasoningLevel}` : ""}`
+              : choice.kind;
+          return out(choice, `Reviewer: ${text}`);
         }
         case "status":
         case "on":

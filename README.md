@@ -10,12 +10,12 @@ reviewer settles it the way Claude Code and Codex Auto do:
    hide execution (`$(...)`, backticks, `eval`) need an exact rule.
 2. **Model.** A second model judges the request against your latest message:
    routine reversible work is allowed, destructive or unrequested work is
-   denied, unclear work is left to you. By default it is Claude Haiku through
-   BB's own Claude Code provider, run as a hidden, short-lived thread on the
-   reviewed thread's machine, so it uses the sign-in BB already has (Account
-   Pooler included) and needs no separate login. Any other BB provider and
-   model works, and `claude -p`, `codex exec` or `agy -p` on the server are
-   options too.
+   denied, unclear work is left to you. Pick the model in the plugin's
+   **Reviewer** settings with BB's own provider and model picker: a separate
+   model (Claude Haiku through Claude Code by default), the reviewed thread's
+   own model, or rules only. The review runs as a hidden, short-lived thread on
+   the reviewed thread's machine with the sign-in BB already has (Account
+   Pooler included) and is deleted after it answers.
 3. **You.** Anything the reviewer does not settle (no verdict, timeout, error,
    or "ask") stays a normal approval card.
 
@@ -30,9 +30,16 @@ Plan approvals and questions always stay with you.
 | A provider's own Auto | Off; opt in to review what that Auto still escalates |
 | Accept edits | The thread's switch, then a per-provider override, then the default (on for providers without their own Auto) |
 
-Switch it per thread from the **Reviewer** segment above the composer or with
-`bb approval-reviewer on|off|default`. `bb approval-reviewer status` lists the
-decisions and why each was made.
+In a thread you see:
+
+- a row under the header while the reviewer checks a request, and the reason
+  when it leaves the waiting approval card to you;
+- a **Reviewer** segment above the composer with who reviews, every decision
+  and its reason, and a per-thread Default / On / Off switch.
+
+`bb approval-reviewer status`, `on|off|default` and
+`reviewer <provider>/<model> | same-as-thread | rules-only` do the same from a
+terminal.
 
 ## Settings
 
@@ -43,9 +50,7 @@ decisions and why each was made.
 | Per-provider overrides | none (`providerId=on|off` per line) |
 | Always allow | `git status`, `git diff`, `git log`, `ls`, `mcp(bb-bridge/*)` |
 | Always deny | `sudo`, `rm -rf /`, `git push --force`, `git push -f` |
-| Reviewer | A BB provider (hidden thread); or `claude -p`, `codex exec`, `agy -p` on the server; or off |
-| Reviewer provider | `claude-code` (pick one other than the reviewed agent's) |
-| Reviewer model | `claude-haiku-5-5` |
+| Reviewer (own section) | A separate model: Claude Code · Haiku 5.5 · Low; or the thread's own model; or rules only |
 | Reviewer timeout | 60 s |
 
 ## Development

@@ -27,6 +27,7 @@ the user.
 bb approval-reviewer status [--thread <id>] [--json]   # active?, why, recent decisions
 bb approval-reviewer on|off|default [--thread <id>]    # per-thread switch
 bb approval-reviewer check "<command>"                 # which rule decides a command
+bb approval-reviewer reviewer [<provider>/<model> [<reasoning>] | same-as-thread | rules-only]
 ```
 
 Without `--thread` the current thread (`BB_THREAD_ID`) is used.
@@ -41,9 +42,9 @@ Without `--thread` the current thread (`BB_THREAD_ID`) is used.
 2. Otherwise a second model judges the request against the user's latest
    message. By default that is Claude Haiku through BB's Claude Code provider,
    run as a hidden, short-lived thread titled "Approval review" on the
-   reviewed thread's machine and deleted afterwards. Settings can pick another
-   BB provider and model, or `claude -p`, `codex exec` or `agy -p` on the BB
-   server machine (those must be signed in there).
+   reviewed thread's machine and deleted afterwards. The plugin's Reviewer
+   settings (or `bb approval-reviewer reviewer`) pick another BB provider and
+   model, the reviewed thread's own model, or rules only.
 3. A timeout, error or unreadable answer leaves the request to the user.
 
 ## If you are an agent and your request was denied

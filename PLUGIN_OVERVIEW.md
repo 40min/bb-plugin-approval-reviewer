@@ -1,13 +1,23 @@
-# Approval Reviewer
+## What you get
 
-Auto mode for every provider. When an agent asks for approval, the reviewer
-checks your allow and deny rules, then asks a second model (Claude Haiku
-through BB by default, or any provider you pick) whether the action fits what
-you asked for. Safe routine work runs, destructive or
-unrequested work is denied and the agent is told why, and anything unclear
-stays with you as a normal approval card.
+When an agent stops to ask for approval, the reviewer answers for you the way Claude Code and Codex Auto do. Routine work that fits what you asked for runs. Destructive or unrequested work is denied, and the agent gets a message with the reason so it can pick a safer way. Anything unclear stays with you as the normal approval card.
 
-- On by default for providers without their own Auto; switch it per thread
-  from the context row above the composer or with `bb approval-reviewer`.
-- Leaves Full access and a provider's own Auto alone unless you opt in.
-- Every decision is listed on the thread with who made it and why.
+It covers commands, file writes, tool and MCP calls, and permission grants. Plan approvals and the agent's questions always stay with you.
+
+## How it decides
+
+1. **Your rules.** Deny rules first, then allow rules, such as `command(git status)`, `tool(read_*)`, `mcp(github/*)` or `file(/tmp/*)`. A chained command runs only if every part is allowed, and any denied part denies it. A command that hides execution, such as `$(...)` or `eval`, matches only an exact rule.
+2. **A second model.** If no rule decides, a second model reads the request next to your latest message and answers allow, deny or ask. By default that is Claude Haiku through BB's Claude Code provider. It runs as a hidden thread on the same machine, uses the sign-in BB already has, and is deleted afterwards. You can pick any other BB provider and model, or `claude -p`, `codex exec` or `agy -p` on the BB server.
+3. **You.** An "ask" answer, a timeout or an error leaves the card to you.
+
+## Where it runs
+
+- **Full access:** never, because nothing asks.
+- **A provider's own Auto** (Antigravity, Claude Code, Codex): off by default, so the provider decides. You can opt in to review what that Auto still escalates.
+- **Accept edits:** decided by the thread's switch, then a per-provider setting, then the default. The default is on for providers without an Auto mode of their own.
+
+The **Reviewer** segment above the composer shows whether it is on, what it is doing and every decision with its reason. You can switch it per thread there. `bb approval-reviewer status`, `on`, `off`, `default` and `check "<command>"` do the same from a terminal, for you or an agent.
+
+## Requirements
+
+The model step uses a provider you have in BB, Claude Code by default. Each review is one short turn on that provider's quota and takes a few seconds. Rules alone cost nothing, and you can turn the model step off.

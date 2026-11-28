@@ -68,6 +68,14 @@ So an explicit permission works when the user types it in the thread, in any
 message, and later messages override earlier ones. Messages sent by other
 agents or threads do not count as the user's words.
 
+## Traces
+
+`bb approval-reviewer trace --thread <id>` (or `--all`) shows each recent
+decision with its stages and timings; `stats --since 14d` summarizes them and
+lists pre-screen probabilities split by the reviewer's verdict;
+`export /abs/path.jsonl --since 30d` writes full traces (context sent, prompts,
+the user's later decisions) on the BB server machine for analysis.
+
 ## If you are an agent and your request was denied
 
 The reviewer sends you a message starting with "Approval Reviewer denied".

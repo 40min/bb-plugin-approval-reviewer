@@ -71,6 +71,24 @@ In a thread you see:
 `reviewer <provider>/<model> | same-as-thread | rules-only` do the same from a
 terminal.
 
+## Traces
+
+Every decision is stored in the plugin's own database on the BB server for 90
+days (at most 20,000): the request, which stage decided (rule, precedent,
+pre-screen, reviewer), each stage's timing and tokens, the pre-screen's
+probability, the context and prompt sent to the models, and, for requests
+left to you, what you then decided.
+
+```sh
+bb approval-reviewer trace --thread <id>     # or --all; every stage with its timing
+bb approval-reviewer stats --since 14d       # what decides how often, latency, pre-screen threshold evidence
+bb approval-reviewer export /tmp/traces.jsonl --since 30d
+```
+
+`stats` lists the pre-screen probabilities of requests it was unsure about,
+split by what the reviewer then did, which is the evidence for moving the
+threshold.
+
 ## Settings
 
 | Setting | Default |

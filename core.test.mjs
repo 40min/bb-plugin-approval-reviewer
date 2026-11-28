@@ -197,3 +197,22 @@ test("decision pre-screen: request carries the action and user words as data; re
   assert.equal(DECISION_PRESETS.openrouter.url, "https://openrouter.ai/api/alpha/decisions");
   assert.equal(DECISION_PRESETS.openrouter.model, "typesafe/jev-1.14");
 });
+
+test("trace stats: what decided, latency, and the pre-screen's threshold evidence", async () => {
+  const { summarizeTraces } = await import("./core.ts");
+  const pre = (p, result) => ({ stage: "pre-screen", result, ms: 400, detail: { needsHuman: p } });
+  const summary = summarizeTraces([
+    { at: 1, decision: "allow", by: "decision-model", totalMs: 500, steps: [pre(0.02, "allow")], outcome: null },
+    { at: 2, decision: "allow", by: "model", totalMs: 4000, steps: [pre(0.3, "pass"), { stage: "reviewer", result: "answered", ms: 3500 }], outcome: null },
+    { at: 3, decision: "ask", by: "model", totalMs: 5000, steps: [pre(0.97, "pass")], outcome: "deny" },
+    { at: 4, decision: "deny", by: "rule", totalMs: 20, steps: [{ stage: "hard-deny", result: "deny" }], outcome: null },
+  ]);
+  assert.equal(summary.total, 4);
+  assert.deepEqual(summary.by, { "decision-model": 1, model: 2, rule: 1 });
+  assert.equal(summary.medianMs.model, 4000);
+  assert.deepEqual(summary.leftToUser, { total: 1, userAllowed: 0, userDenied: 1 });
+  assert.equal(summary.preScreen.calls, 3);
+  assert.equal(summary.preScreen.allowedRightAway, 1);
+  assert.deepEqual(summary.preScreen.passedButReviewerAllowed, [0.3]);
+  assert.deepEqual(summary.preScreen.passedAndReviewerStopped, [0.97]);
+});

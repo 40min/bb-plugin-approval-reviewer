@@ -8,6 +8,7 @@
 // explained to the agent with a steer message, because bb's deny carries no
 // reason. Every decision is kept in the thread's plugin metadata for the
 // context-row segment, the CLI and the skill.
+import { writeFileSync } from "node:fs";
 import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import {
@@ -21,6 +22,8 @@ import {
   DEFAULT_REVIEW_POLICY,
   buildReviewerPrompt,
   findPrecedents,
+  summarizeTraces,
+  type TraceRow,
   selectUserContext,
   type PastDecision,
   parseProviderOverrides,
@@ -122,12 +125,36 @@ const storedSchema = z
 type Stored = z.infer<typeof storedSchema>;
 
 
+/** One stage of a decision, for the trace log. */
+interface TraceStep {
+  stage: "hard-deny" | "guarded" | "allow-rule" | "precedent" | "pre-screen" | "reviewer";
+  result: string;
+  ms?: number;
+  detail?: Record<string, unknown>;
+}
+
+/** Everything about one decision that helps tune it later. Filled as the decision runs. */
+interface Trace {
+  steps: TraceStep[];
+  context?: Record<string, unknown>;
+  preScreenState?: string;
+  reviewerPrompt?: string;
+}
+
 interface ReviewedThread {
   id: string;
   projectId: string;
   environmentId: string | null;
   providerId: string;
   title: string | null;
+}
+
+/** "7d", "12h", "30m" → milliseconds; anything else → 7 days. */
+function parseDuration(text: string | undefined): number {
+  const match = /^(\d+)([dhm])$/.exec(text ?? "");
+  if (!match) return 7 * 86_400_000;
+  const value = Number(match[1]);
+  return value * (match[2] === "d" ? 86_400_000 : match[2] === "h" ? 3_600_000 : 60_000);
 }
 
 function errorText(error: unknown): string {
@@ -242,6 +269,139 @@ export default async function plugin(bb: BbPluginApi) {
   });
 
   const inFlight = new Set<string>();
+
+  const TRACE_KEEP_DAYS = 90;
+  const TRACE_KEEP_ROWS = 20000;
+  const db = bb.storage.database();
+  bb.storage.migrate(db, [
+    `CREATE TABLE IF NOT EXISTS traces (
+      interaction_id TEXT PRIMARY KEY,
+      at INTEGER NOT NULL,
+      thread_id TEXT NOT NULL,
+      provider_id TEXT NOT NULL,
+      permission_mode TEXT,
+      request_json TEXT NOT NULL,
+      steps_json TEXT NOT NULL,
+      context_json TEXT,
+      pre_screen_state TEXT,
+      reviewer_prompt TEXT,
+      decision TEXT NOT NULL,
+      decided_by TEXT NOT NULL,
+      reason TEXT NOT NULL,
+      total_ms INTEGER NOT NULL,
+      outcome TEXT,
+      outcome_at INTEGER
+    )`,
+    `CREATE INDEX IF NOT EXISTS traces_at ON traces (at)`,
+    `CREATE INDEX IF NOT EXISTS traces_thread ON traces (thread_id, at)`,
+  ]);
+  const insertTrace = db.prepare(`INSERT OR REPLACE INTO traces
+    (interaction_id, at, thread_id, provider_id, permission_mode, request_json, steps_json, context_json, pre_screen_state, reviewer_prompt, decision, decided_by, reason, total_ms)
+    VALUES (@interactionId, @at, @threadId, @providerId, @permissionMode, @request, @steps, @context, @preScreenState, @reviewerPrompt, @decision, @by, @reason, @totalMs)`);
+  let insertsSincePrune = 0;
+
+  /** Keeps one row per decision; never fails a review. */
+  function saveTrace(entry: {
+    interactionId: string;
+    at: number;
+    threadId: string;
+    providerId: string;
+    permissionMode: string | null;
+    request: RequestSummary;
+    trace: Trace;
+    decision: Decision;
+    by: string;
+    reason: string;
+    totalMs: number;
+  }) {
+    try {
+      insertTrace.run({
+        interactionId: entry.interactionId,
+        at: entry.at,
+        threadId: entry.threadId,
+        providerId: entry.providerId,
+        permissionMode: entry.permissionMode,
+        request: JSON.stringify(entry.request),
+        steps: JSON.stringify(entry.trace.steps),
+        context: entry.trace.context ? JSON.stringify(entry.trace.context) : null,
+        preScreenState: entry.trace.preScreenState ?? null,
+        reviewerPrompt: entry.trace.reviewerPrompt ?? null,
+        decision: entry.decision,
+        by: entry.by,
+        reason: entry.reason,
+        totalMs: entry.totalMs,
+      });
+      if (++insertsSincePrune >= 200) {
+        insertsSincePrune = 0;
+        db.prepare(`DELETE FROM traces WHERE at < ?`).run(Date.now() - TRACE_KEEP_DAYS * 86_400_000);
+        db.prepare(`DELETE FROM traces WHERE interaction_id NOT IN (SELECT interaction_id FROM traces ORDER BY at DESC LIMIT ?)`).run(TRACE_KEEP_ROWS);
+      }
+    } catch (error) {
+      bb.log.warn(`could not save trace: ${errorText(error)}`);
+    }
+  }
+
+  interface TraceDbRow {
+    interaction_id: string;
+    at: number;
+    thread_id: string;
+    provider_id: string;
+    permission_mode: string | null;
+    request_json: string;
+    steps_json: string;
+    context_json: string | null;
+    pre_screen_state: string | null;
+    reviewer_prompt: string | null;
+    decision: string;
+    decided_by: string;
+    reason: string;
+    total_ms: number;
+    outcome: string | null;
+    outcome_at: number | null;
+  }
+
+  /** Fills in the user's own decision on requests the reviewer left to them, once they settled. */
+  async function resolveOutcomes(rows: TraceDbRow[]) {
+    const update = db.prepare(`UPDATE traces SET outcome = ?, outcome_at = ? WHERE interaction_id = ?`);
+    for (const row of rows) {
+      if (row.decision !== "ask" || row.outcome !== null) continue;
+      const interaction = await bb.sdk.threads.interactions
+        .get({ threadId: row.thread_id, interactionId: row.interaction_id })
+        .catch(() => null);
+      if (!interaction || interaction.status === "pending" || interaction.status === "resolving") continue;
+      const decision = (interaction.resolution as { decision?: unknown } | null)?.decision;
+      const outcome = decision === "deny" ? "deny" : decision === "allow_once" || decision === "allow_for_session" ? "allow" : "none";
+      update.run(outcome, interaction.resolvedAt ?? Date.now(), row.interaction_id);
+      row.outcome = outcome;
+    }
+  }
+
+  function selectTraces(args: { threadId?: string; sinceMs?: number; limit: number }): TraceDbRow[] {
+    const where: string[] = [];
+    const params: unknown[] = [];
+    if (args.threadId) {
+      where.push("thread_id = ?");
+      params.push(args.threadId);
+    }
+    if (args.sinceMs) {
+      where.push("at >= ?");
+      params.push(Date.now() - args.sinceMs);
+    }
+    return db
+      .prepare(`SELECT * FROM traces ${where.length ? `WHERE ${where.join(" AND ")}` : ""} ORDER BY at DESC LIMIT ?`)
+      .all(...params, args.limit) as TraceDbRow[];
+  }
+
+  function toTraceRow(row: TraceDbRow): TraceRow {
+    return {
+      at: row.at,
+      decision: row.decision as Decision,
+      by: row.decided_by,
+      totalMs: row.total_ms,
+      steps: JSON.parse(row.steps_json),
+      outcome: row.outcome === "allow" || row.outcome === "deny" ? row.outcome : null,
+    };
+  }
   let providerCache: { at: number; autoProviders: Set<string> } | null = null;
 
   async function providersWithAuto(): Promise<Set<string>> {
@@ -504,6 +664,7 @@ export default async function plugin(bb: BbPluginApi) {
     reasoningLevel: string | null,
     prompt: string,
     timeoutSeconds: number,
+    trace: Trace,
   ): Promise<string> {
     if (!reviewed.environmentId) throw new Error("the reviewed thread has no environment to run the reviewer in");
     const environmentId = reviewed.environmentId;
@@ -526,7 +687,7 @@ export default async function plugin(bb: BbPluginApi) {
           });
           const answer = await waitForAnswer(warm.threadId, afterSeq, deadline, providerId);
           await writeStored(reviewed.id, { warmReviewer: { ...warm, turns: warm.turns + 1 } });
-          await logTimings(warm.threadId, providerId, "warm", startedAt, answer.turnStartedAt, Date.now(), afterSeq);
+          await logTimings(warm.threadId, providerId, model, "warm", startedAt, answer.turnStartedAt, Date.now(), afterSeq, trace);
           return answer.text;
         } catch (error) {
           bb.log.warn(`warm reviewer failed, starting a new one: ${errorText(error)}`);
@@ -552,7 +713,7 @@ export default async function plugin(bb: BbPluginApi) {
       try {
         const answer = await waitForAnswer(reviewer.id, 0, Date.now() + Math.max(1000, deadline - Date.now()), providerId);
         await writeStored(reviewed.id, { warmReviewer: { threadId: reviewer.id, target, turns: 1 } });
-        await logTimings(reviewer.id, providerId, "cold", startedAt, answer.turnStartedAt, Date.now(), 0);
+        await logTimings(reviewer.id, providerId, model, "cold", startedAt, answer.turnStartedAt, Date.now(), 0, trace);
         return answer.text;
       } catch (error) {
         await disposeReviewer(reviewer.id);
@@ -570,6 +731,7 @@ export default async function plugin(bb: BbPluginApi) {
     request: RequestSummary,
     user: ReturnType<typeof selectUserContext>,
     config: Awaited<ReturnType<typeof settings.get>>,
+    trace: Trace,
   ): Promise<{ decision: Decision; by: ReviewRecord["by"]; reason: string } | null> {
     const preset = config.decisionProvider as DecisionPreset | "off";
     if (preset === "off" || !config.decisionApiKey) return null;
@@ -578,16 +740,26 @@ export default async function plugin(bb: BbPluginApi) {
     const model = config.decisionModel.trim() || defaults?.model || "";
     if (!url || !model) return null;
     const startedAt = Date.now();
+    const requestBody = buildDecisionRequest(model, request, user);
+    trace.preScreenState = requestBody.state;
     try {
       const response = await fetch(url, {
         method: "POST",
         headers: { authorization: `Bearer ${config.decisionApiKey}`, "content-type": "application/json" },
-        body: JSON.stringify(buildDecisionRequest(model, request, user)),
+        body: JSON.stringify(requestBody),
         signal: AbortSignal.timeout(4000),
       });
       const body: unknown = await response.json().catch(() => null);
       const needsHuman = response.ok ? readNeedsHuman(body) : null;
-      bb.log.info(`decision pre-screen ${JSON.stringify({ preset, model, status: response.status, needsHuman, ms: Date.now() - startedAt })}`);
+      const ms = Date.now() - startedAt;
+      bb.log.info(`decision pre-screen ${JSON.stringify({ preset, model, status: response.status, needsHuman, ms })}`);
+      const cost = (body as { usage?: { cost?: unknown; input_tokens?: unknown } } | null)?.usage;
+      trace.steps.push({
+        stage: "pre-screen",
+        result: needsHuman === null ? "no-answer" : needsHuman < config.decisionAllowBelow ? "allow" : "pass",
+        ms,
+        detail: { preset, model, status: response.status, needsHuman, threshold: config.decisionAllowBelow, cost: cost?.cost ?? null, inputTokens: cost?.input_tokens ?? null },
+      });
       if (needsHuman !== null && needsHuman < config.decisionAllowBelow) {
         return {
           decision: "allow",
@@ -598,6 +770,7 @@ export default async function plugin(bb: BbPluginApi) {
       return null;
     } catch (error) {
       bb.log.warn(`decision pre-screen failed (${Date.now() - startedAt} ms): ${errorText(error)}`);
+      trace.steps.push({ stage: "pre-screen", result: "error", ms: Date.now() - startedAt, detail: { preset, model, error: errorText(error).slice(0, 300) } });
       return null;
     }
   }
@@ -606,11 +779,13 @@ export default async function plugin(bb: BbPluginApi) {
   async function logTimings(
     threadId: string,
     providerId: string,
+    model: string | null,
     kind: "cold" | "warm",
     startedAt: number,
     turnStartedAt: number | null,
     answeredAt: number,
     afterSeq: number,
+    trace: Trace,
   ) {
     try {
       const rows = await bb.sdk.threads.events.list({
@@ -621,6 +796,18 @@ export default async function plugin(bb: BbPluginApi) {
         afterSeq: String(afterSeq),
       });
       const last = (rows[0]?.data as { tokenUsage?: { last?: Record<string, number> } } | undefined)?.tokenUsage?.last ?? null;
+      trace.steps.push({
+        stage: "reviewer",
+        result: "answered",
+        ms: answeredAt - startedAt,
+        detail: {
+          providerId,
+          model,
+          kind,
+          turnStartedMs: turnStartedAt === null ? null : turnStartedAt - startedAt,
+          tokens: last ? { total: last.totalTokens, cacheRead: last.cacheReadInputTokens, cacheWrite: last.cacheWriteInputTokens, output: last.outputTokens } : null,
+        },
+      });
       bb.log.info(
         `review timings ${JSON.stringify({
           providerId,
@@ -648,6 +835,7 @@ export default async function plugin(bb: BbPluginApi) {
       threadModel: string | null;
       threadReasoningLevel: string | null;
     },
+    trace: Trace,
   ): Promise<{ decision: Decision; by: ReviewRecord["by"]; reason: string }> {
     const config = await settings.get();
     const allow = parseRules(config.allowRules);
@@ -655,26 +843,41 @@ export default async function plugin(bb: BbPluginApi) {
     const guardedRules = parseRules(config.guardedRules);
     for (const bad of [...allow.errors, ...deny.errors, ...guardedRules.errors]) bb.log.warn(`ignoring unparseable rule: ${bad}`);
     const hard = matchingRule(request, deny.rules);
-    if (hard) return { decision: "deny", by: "rule", reason: `Matches rule ${hard.source}` };
+    if (hard) {
+      trace.steps.push({ stage: "hard-deny", result: "deny", detail: { rule: hard.source } });
+      return { decision: "deny", by: "rule", reason: `Matches rule ${hard.source}` };
+    }
     const guardedRule = matchingRule(request, guardedRules.rules);
     let guarded: { rule: string; userWords: string } | undefined;
     if (guardedRule) {
       const userWords = userAskedFor(guardedRule, context.messages);
+      trace.steps.push({ stage: "guarded", result: userWords ? "user-asked" : "deny", detail: { rule: guardedRule.source, userWords } });
       if (!userWords) {
         return { decision: "deny", by: "rule", reason: `Matches rule ${guardedRule.source}, denied unless you ask for it in this thread` };
       }
       guarded = { rule: guardedRule.source, userWords };
     } else {
       const ruled = applyRules(request, allow.rules, []);
-      if (ruled) return { decision: ruled.decision, by: "rule", reason: `Matches rule ${ruled.rule.source}` };
+      if (ruled) {
+        trace.steps.push({ stage: "allow-rule", result: ruled.decision, detail: { rule: ruled.rule.source } });
+        return { decision: ruled.decision, by: "rule", reason: `Matches rule ${ruled.rule.source}` };
+      }
     }
     const precedents = findPrecedents(request, context.past);
     if (precedents.exactUser?.decision === "allow") {
+      trace.steps.push({ stage: "precedent", result: "allow" });
       return { decision: "allow", by: "precedent", reason: "You allowed this same request earlier in this thread." };
     }
     const user = selectUserContext(context.messages, request);
+    trace.context = {
+      userMessages: context.messages.length,
+      latestChars: user.latest?.length ?? 0,
+      firstChars: user.first?.length ?? 0,
+      earlier: user.earlier,
+      precedents: precedents.similar.map((entry) => ({ decision: entry.decision, by: entry.by, headline: entry.request.headline.slice(0, 200) })),
+    };
     if (!guarded) {
-      const fast = await preScreen(request, user, config);
+      const fast = await preScreen(request, user, config, trace);
       if (fast) return fast;
     }
     const choice = await readReviewerChoice();
@@ -693,16 +896,18 @@ export default async function plugin(bb: BbPluginApi) {
       precedents: precedents.similar,
       ...(guarded ? { guarded } : {}),
     }, config.reviewerPolicy);
+    trace.reviewerPrompt = prompt;
     bb.log.info(`review prompt: ${prompt.length} chars, ${context.messages.length} user messages, ${precedents.similar.length} precedents`);
     try {
       const target =
         choice.kind === "model"
           ? { providerId: choice.providerId, model: choice.model, reasoningLevel: choice.reasoningLevel ?? null }
           : { providerId: reviewed.providerId, model: context.threadModel, reasoningLevel: context.threadReasoningLevel };
-      const output = await runBbReviewer(reviewed, target.providerId, target.model, target.reasoningLevel, prompt, config.timeoutSeconds);
+      const output = await runBbReviewer(reviewed, target.providerId, target.model, target.reasoningLevel, prompt, config.timeoutSeconds, trace);
       return { ...parseVerdict(output), by: "model" };
     } catch (error) {
       bb.log.warn(`reviewer failed: ${errorText(error)}`);
+      trace.steps.push({ stage: "reviewer", result: "error", detail: { error: errorText(error).slice(0, 300) } });
       return { decision: "ask", by: "error", reason: errorText(error).slice(0, 300) };
     }
   }
@@ -736,6 +941,8 @@ export default async function plugin(bb: BbPluginApi) {
 
     const headline = request.headline.slice(0, 300);
     await writeStored(thread.id, { reviewing: { headline, startedAt: Date.now() } });
+    const startedAt = Date.now();
+    const trace: Trace = { steps: [] };
     const verdict = await decide(request, thread, {
       providerId: thread.providerId,
       threadTitle: thread.title,
@@ -743,7 +950,7 @@ export default async function plugin(bb: BbPluginApi) {
       past: await pastDecisions(thread.id, new Set(scope.stored.reviewedIds ?? [])),
       threadModel: turn.model,
       threadReasoningLevel: turn.reasoningLevel,
-    });
+    }, trace);
 
     let decision = verdict.decision;
     if (decision === "allow" && !available.includes("allow_once")) decision = "ask";
@@ -777,6 +984,19 @@ export default async function plugin(bb: BbPluginApi) {
       }
     }
     await record(thread.id, entry);
+    saveTrace({
+      interactionId: interaction.id,
+      at: entry.at,
+      threadId: thread.id,
+      providerId: thread.providerId,
+      permissionMode: turn.permissionMode,
+      request,
+      trace,
+      decision,
+      by: entry.by,
+      reason: entry.reason,
+      totalMs: Date.now() - startedAt,
+    });
 
     if (decision === "deny") {
       const text = [
@@ -841,6 +1061,9 @@ export default async function plugin(bb: BbPluginApi) {
     '  bb approval-reviewer check "<command>"                 Which rule, if any, decides a command',
     "  bb approval-reviewer reviewer [<provider>/<model> [<reasoning>] | same-as-thread | rules-only]",
     "                                                         Show or set who reviews, e.g. claude-code/claude-haiku-5-5 low",
+    "  bb approval-reviewer trace [--thread <id>|--all] [--limit 20] [--json]   Recent decisions with every stage and its timing",
+    "  bb approval-reviewer stats [--since 7d] [--json]       What decided how often, latency, the pre-screen's threshold evidence",
+    "  bb approval-reviewer export <file.jsonl> [--since 30d]  Full traces (context sent, prompts, outcomes) on the BB server machine",
     "Without --thread the current thread (BB_THREAD_ID) is used.",
   ].join("\n");
 
@@ -866,6 +1089,9 @@ export default async function plugin(bb: BbPluginApi) {
       { name: "off", summary: "Leave this thread's approvals to the user", usage: "bb approval-reviewer off [--thread <id>]" },
       { name: "default", summary: "Follow the plugin defaults for this thread", usage: "bb approval-reviewer default [--thread <id>]" },
       { name: "check", summary: "Which rule decides a command", usage: 'bb approval-reviewer check "<command>"' },
+      { name: "trace", summary: "Recent decisions with every stage and its timing", usage: "bb approval-reviewer trace [--thread <id>|--all] [--limit 20] [--json]" },
+      { name: "stats", summary: "Counts, latency and pre-screen threshold evidence", usage: "bb approval-reviewer stats [--since 7d] [--json]" },
+      { name: "export", summary: "Write full traces as JSONL on the BB server machine", usage: "bb approval-reviewer export <file.jsonl> [--since 30d]" },
       {
         name: "reviewer",
         summary: "Show or set who reviews requests no rule decides",
@@ -901,6 +1127,68 @@ export default async function plugin(bb: BbPluginApi) {
           }
           const result = applyRules(request, parseRules(config.allowRules).rules, []);
           return out(result, result ? `${result.decision} by ${result.rule.source}` : "No rule matches; the model reviewer decides.");
+        }
+        case "trace": {
+          const limitFlag = operands.indexOf("--limit");
+          const limit = Math.min(200, Math.max(1, Number(limitFlag >= 0 ? operands[limitFlag + 1] : 20) || 20));
+          const all = operands.includes("--all");
+          if (!all && !threadId) return { exitCode: 1, stderr: "Pass --thread <id> or --all, or run inside a bb thread." };
+          const rows = selectTraces({ ...(all ? {} : { threadId: threadId! }), limit });
+          await resolveOutcomes(rows);
+          const view = rows.map((row) => ({
+            at: new Date(row.at).toISOString(),
+            thread: row.thread_id,
+            decision: row.decision,
+            by: row.decided_by,
+            totalMs: row.total_ms,
+            outcome: row.outcome,
+            request: (JSON.parse(row.request_json) as RequestSummary).headline.slice(0, 120),
+            steps: (JSON.parse(row.steps_json) as TraceStep[]).map(
+              (step) => `${step.stage}:${step.result}${step.ms !== undefined ? `(${step.ms}ms)` : ""}${typeof step.detail?.needsHuman === "number" ? `[p=${(step.detail.needsHuman as number).toFixed(2)}]` : ""}`,
+            ),
+            reason: row.reason.slice(0, 160),
+          }));
+          const text = view
+            .map((entry) => `${entry.at}  ${entry.decision.padEnd(5)} by ${entry.by.padEnd(14)} ${String(entry.totalMs).padStart(6)}ms  ${entry.request}\n    ${entry.steps.join(" → ")}${entry.outcome ? `  · you: ${entry.outcome}` : ""}\n    ${entry.reason}`)
+            .join("\n");
+          return out(view, text || "No decisions traced yet.");
+        }
+        case "stats": {
+          const sinceFlag = operands.indexOf("--since");
+          const since = parseDuration(sinceFlag >= 0 ? operands[sinceFlag + 1] : "7d");
+          const rows = selectTraces({ sinceMs: since, limit: 20000 });
+          await resolveOutcomes(rows.filter((row) => row.decision === "ask" && row.outcome === null).slice(0, 200));
+          const summary = summarizeTraces(rows.map(toTraceRow));
+          const fmt = (values: number[]) => (values.length ? values.map((value) => value.toFixed(2)).sort().join(", ") : "none");
+          const text = [
+            `Decisions: ${summary.total} (${Object.entries(summary.decisions).map(([key, value]) => `${key} ${value}`).join(", ")})`,
+            `Decided by: ${Object.entries(summary.by).map(([key, value]) => `${key} ${value} (median ${summary.medianMs[key]} ms)`).join("; ")}`,
+            `Left to you: ${summary.leftToUser.total}, you then allowed ${summary.leftToUser.userAllowed} and denied ${summary.leftToUser.userDenied}`,
+            `Pre-screen: ${summary.preScreen.calls} calls, ${summary.preScreen.allowedRightAway} allowed right away`,
+            `  unsure but the reviewer allowed (p): ${fmt(summary.preScreen.passedButReviewerAllowed)}`,
+            `  unsure and the reviewer stopped it (p): ${fmt(summary.preScreen.passedAndReviewerStopped)}`,
+          ].join("\n");
+          return out(summary, text);
+        }
+        case "export": {
+          const file = operands.find((operand) => !operand.startsWith("--") && operand !== operands[operands.indexOf("--since") + 1]);
+          if (!file || !file.startsWith("/")) return { exitCode: 1, stderr: "Pass an absolute path on the BB server machine, e.g. /tmp/approval-traces.jsonl" };
+          const sinceFlag = operands.indexOf("--since");
+          const rows = selectTraces({ sinceMs: parseDuration(sinceFlag >= 0 ? operands[sinceFlag + 1] : "30d"), limit: 20000 });
+          await resolveOutcomes(rows.filter((row) => row.decision === "ask" && row.outcome === null).slice(0, 500));
+          const lines = rows.map((row) =>
+            JSON.stringify({
+              ...row,
+              request: JSON.parse(row.request_json),
+              steps: JSON.parse(row.steps_json),
+              context: row.context_json ? JSON.parse(row.context_json) : null,
+              request_json: undefined,
+              steps_json: undefined,
+              context_json: undefined,
+            }),
+          );
+          writeFileSync(file, lines.join("\n") + (lines.length ? "\n" : ""), { mode: 0o600 });
+          return out({ file, rows: lines.length }, `Wrote ${lines.length} traces to ${file}`);
         }
         case "reviewer": {
           const [target, reasoning] = operands;

@@ -686,3 +686,57 @@ export function readNeedsHuman(body: unknown): number | null {
   const value = answer.noul;
   return typeof value === "number" && value >= 0 && value <= 1 ? value : null;
 }
+
+// ---------------------------------------------------------------------------
+// Trace statistics: what to look at before tuning the context or the threshold.
+
+export interface TraceRow {
+  at: number;
+  decision: Decision;
+  by: string;
+  totalMs: number;
+  steps: { stage: string; result: string; ms?: number; detail?: Record<string, unknown> }[];
+  /** The user's own final decision on a request the reviewer left to them. */
+  outcome: "allow" | "deny" | null;
+}
+
+export function summarizeTraces(rows: readonly TraceRow[]) {
+  const by: Record<string, number> = {};
+  const decisions: Record<string, number> = {};
+  const latency: Record<string, number[]> = {};
+  const preScreen: { needsHuman: number; result: string; reviewer: Decision | null; outcome: TraceRow["outcome"] }[] = [];
+  for (const row of rows) {
+    by[row.by] = (by[row.by] ?? 0) + 1;
+    decisions[row.decision] = (decisions[row.decision] ?? 0) + 1;
+    (latency[row.by] ??= []).push(row.totalMs);
+    const step = row.steps.find((entry) => entry.stage === "pre-screen");
+    const needsHuman = step?.detail?.needsHuman;
+    if (step && typeof needsHuman === "number") {
+      preScreen.push({ needsHuman, result: step.result, reviewer: row.by === "model" ? row.decision : null, outcome: row.outcome });
+    }
+  }
+  const median = (values: number[]) => {
+    const sorted = [...values].sort((left, right) => left - right);
+    return sorted.length ? sorted[Math.floor((sorted.length - 1) / 2)]! : null;
+  };
+  const leftToUser = rows.filter((row) => row.decision === "ask");
+  return {
+    total: rows.length,
+    decisions,
+    by,
+    medianMs: Object.fromEntries(Object.entries(latency).map(([key, values]) => [key, median(values)])),
+    leftToUser: {
+      total: leftToUser.length,
+      userAllowed: leftToUser.filter((row) => row.outcome === "allow").length,
+      userDenied: leftToUser.filter((row) => row.outcome === "deny").length,
+    },
+    preScreen: {
+      calls: preScreen.length,
+      allowedRightAway: preScreen.filter((entry) => entry.result === "allow").length,
+      /** Pre-screen was unsure, but the reviewer allowed: candidates for a higher threshold. */
+      passedButReviewerAllowed: preScreen.filter((entry) => entry.result === "pass" && entry.reviewer === "allow").map((entry) => entry.needsHuman),
+      /** Pre-screen was unsure and the reviewer denied or asked: what the threshold protects. */
+      passedAndReviewerStopped: preScreen.filter((entry) => entry.result === "pass" && (entry.reviewer === "deny" || entry.reviewer === "ask")).map((entry) => entry.needsHuman),
+    },
+  };
+}

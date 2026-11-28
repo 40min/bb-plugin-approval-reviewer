@@ -45,7 +45,18 @@ Without `--thread` the current thread (`BB_THREAD_ID`) is used.
    reviewed thread's machine and deleted afterwards. The plugin's Reviewer
    settings (or `bb approval-reviewer reviewer`) pick another BB provider and
    model, the reviewed thread's own model, or rules only.
+   The model sees the user's latest message, the start of the first one, and
+   from the others only sentences about this action or about permission
+   (about 6,000 characters in all), plus up to five earlier decisions on the
+   same program or tool. Agent messages and tool output are never included.
+   A request the user already allowed verbatim in this thread is allowed
+   again without the model ("by precedent"). The policy part of the prompt is
+   the "Reviewer instructions" setting.
 3. A timeout, error or unreadable answer leaves the request to the user.
+
+So an explicit permission works when the user types it in the thread, in any
+message, and later messages override earlier ones. Messages sent by other
+agents or threads do not count as the user's words.
 
 ## If you are an agent and your request was denied
 

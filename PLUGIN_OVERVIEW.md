@@ -8,6 +8,7 @@ It covers commands, file writes, tool and MCP calls, and permission grants. Plan
 
 1. **Your rules.** Deny rules first, then allow rules, such as `command(git status)`, `tool(read_*)`, `mcp(github/*)` or `file(/tmp/*)`. A chained command runs only if every part is allowed, and any denied part denies it. A command that hides execution, such as `$(...)` or `eval`, matches only an exact rule.
 2. **A second model.** If no rule decides, a second model reads the request next to your latest message and answers allow, deny or ask. By default that is Claude Haiku through BB's Claude Code provider. Pick another one with BB's own provider and model picker, use the reviewed thread's own model, or turn the model step off. The review runs as a hidden thread on the same machine, uses the sign-in BB already has, and is deleted afterwards.
+   The model reads your own words, not the agent's: your latest message, the start of your first one, and from the rest only the sentences about this action or about permission. It also sees your earlier Allow and Deny decisions on the same program in this thread, and a request you already allowed verbatim runs again without asking the model. A review costs about 500 to 1,500 tokens of prompt.
 3. **You.** An "ask" answer, a timeout or an error leaves the card to you.
 
 ## Where it runs
@@ -20,4 +21,4 @@ A row under the thread header shows what the reviewer is checking, and why it le
 
 ## Requirements
 
-The model step uses a provider you have in BB, Claude Code by default. Each review is one short turn on that provider's quota and takes a few seconds. Rules alone cost nothing, and you can turn the model step off.
+The model step uses a provider you have in BB, Claude Code by default. Each review is one short turn on that provider's quota and takes a few seconds. The instructions that tell the model when to allow, deny or ask are editable. Rules alone cost nothing, and you can turn the model step off.

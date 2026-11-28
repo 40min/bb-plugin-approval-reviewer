@@ -16,6 +16,15 @@ reviewer settles it the way Claude Code and Codex Auto do:
    own model, or rules only. The review runs as a hidden, short-lived thread on
    the reviewed thread's machine with the sign-in BB already has (Account
    Pooler included) and is deleted after it answers.
+   The model reads your own words, not the agent's: your latest message, the
+   start of your first one, and from the messages in between only the
+   sentences about this action or about permission ("you may push to main",
+   "never touch prod"), about 6,000 characters at most. Agent text and command
+   output are left out, so they cannot talk the reviewer into anything. It also
+   sees up to five earlier decisions in the thread on the same program or tool.
+   If you already allowed the very same request in this thread, it is allowed
+   again without asking the model. The instructions that tell the model when
+   to allow, deny or ask are editable in settings.
 3. **You.** Anything the reviewer does not settle (no verdict, timeout, error,
    or "ask") stays a normal approval card.
 
@@ -51,6 +60,7 @@ terminal.
 | Always allow | `git status`, `git diff`, `git log`, `ls`, `mcp(bb-bridge/*)` |
 | Always deny | `sudo`, `rm -rf /`, `git push --force`, `git push -f` |
 | Reviewer (own section) | A separate model: Claude Code · Haiku 5.5 · Low; or the thread's own model; or rules only |
+| Reviewer instructions | The Claude Code / Codex Auto policy; edit it, or clear it to restore the default |
 | Reviewer timeout | 60 s |
 
 ## Development

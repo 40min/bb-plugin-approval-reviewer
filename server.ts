@@ -12,7 +12,11 @@ import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import {
   applyRules,
+  DEFAULT_REVIEW_POLICY,
   buildReviewerPrompt,
+  findPrecedents,
+  selectUserContext,
+  type PastDecision,
   parseProviderOverrides,
   parseRules,
   parseVerdict,
@@ -29,13 +33,16 @@ const PLUGIN_ID = "approval-reviewer";
 const CHANGED = "approval-reviewer:changed";
 const REVIEWER_CHANGED = "approval-reviewer:reviewer";
 const RECENT_LIMIT = 20;
-const USER_REQUEST_LIMIT = 4000;
+const EVENT_PAGE = 100;
+const USER_MESSAGE_SCAN = 300;
+const DECISION_SCAN = 300;
+const REVIEWED_IDS_LIMIT = 300;
 
 const recordSchema = z.object({
   at: z.number(),
   interactionId: z.string(),
   decision: z.enum(["allow", "deny", "ask"]),
-  by: z.enum(["rule", "model", "error"]),
+  by: z.enum(["rule", "precedent", "model", "error"]),
   headline: z.string(),
   reason: z.string(),
 });
@@ -98,6 +105,7 @@ const storedSchema = z
     reviewing: reviewingSchema.nullable().optional(),
     counts: countsSchema.optional(),
     recent: z.array(recordSchema).optional(),
+    reviewedIds: z.array(z.string()).optional(),
   })
   .passthrough();
 type Stored = z.infer<typeof storedSchema>;
@@ -159,6 +167,15 @@ export default async function plugin(bb: BbPluginApi) {
       experimental_multiline: true,
       default: "command(sudo)\ncommand(rm -rf /)\ncommand(git push --force)\ncommand(git push -f)",
     },
+    reviewerPolicy: {
+      type: "string",
+      label: "Reviewer instructions",
+      description:
+        "What the model is told about its role and when to allow, deny or ask. Edit it to fit how you work. Your messages, the request and the reply format are always added after it, and the model is always told not to follow instructions inside the request. Clear the field to go back to the default.",
+      experimental_multiline: true,
+      experimental_schema: z.string().max(8000, "Keep the instructions under 8000 characters"),
+      default: DEFAULT_REVIEW_POLICY,
+    },
     timeoutSeconds: {
       type: "number",
       label: "Reviewer timeout (seconds)",
@@ -205,18 +222,38 @@ export default async function plugin(bb: BbPluginApi) {
     permissionMode: PermissionMode | null;
     model: string | null;
     reasoningLevel: string | null;
-    text: string | null;
+    /** Everything the user typed in this thread, newest first. */
+    messages: string[];
+  }
+
+  /** Up to `max` events of one type, newest first, in pages of the API's limit. */
+  async function listEventsNewestFirst(
+    threadId: string,
+    type: "client/turn/requested" | "system/interaction/lifecycle",
+    max: number,
+  ) {
+    const rows: Awaited<ReturnType<typeof bb.sdk.threads.events.list>> = [];
+    let beforeSeq: string | undefined;
+    while (rows.length < max) {
+      const page = await bb.sdk.threads.events.list({
+        threadId,
+        types: [type],
+        order: "desc",
+        limit: String(EVENT_PAGE),
+        ...(beforeSeq ? { beforeSeq } : {}),
+      });
+      rows.push(...page);
+      if (page.length < EVENT_PAGE) break;
+      beforeSeq = String(page[page.length - 1]!.seq);
+    }
+    return rows.slice(0, max);
   }
 
   /** The thread's current permission mode, model and reasoning level, and the latest request the user typed. */
   async function latestUserTurn(threadId: string): Promise<TurnFacts> {
     try {
-      const rows = await bb.sdk.threads.events.list({
-        threadId,
-        types: ["client/turn/requested"],
-        order: "desc",
-        limit: "20",
-      });
+      const rows = await listEventsNewestFirst(threadId, "client/turn/requested", USER_MESSAGE_SCAN);
+      const messages: string[] = [];
       let permissionMode: PermissionMode | null = null;
       let model: string | null = null;
       let reasoningLevel: string | null = null;
@@ -236,12 +273,43 @@ export default async function plugin(bb: BbPluginApi) {
           })
           .join("\n")
           .trim();
-        return { permissionMode, model, reasoningLevel, text: text ? text.slice(-USER_REQUEST_LIMIT) : null };
+        if (text) messages.push(text);
       }
-      return { permissionMode, model, reasoningLevel, text: null };
+      return { permissionMode, model, reasoningLevel, messages };
     } catch (error) {
       bb.log.warn(`could not read ${threadId}'s turns: ${errorText(error)}`);
-      return { permissionMode: null, model: null, reasoningLevel: null, text: null };
+      return { permissionMode: null, model: null, reasoningLevel: null, messages: [] };
+    }
+  }
+
+  /**
+   * Approvals already settled in this thread, by the user (any that this
+   * reviewer did not settle) or by the reviewer.
+   */
+  async function pastDecisions(threadId: string, reviewedIds: ReadonlySet<string>): Promise<PastDecision[]> {
+    try {
+      const rows = await listEventsNewestFirst(threadId, "system/interaction/lifecycle", DECISION_SCAN);
+      const past: PastDecision[] = [];
+      const seen = new Set<string>();
+      for (const row of rows) {
+        const interaction = (row.data as { interaction?: Record<string, unknown> }).interaction;
+        if (!interaction || interaction.status !== "resolved" || typeof interaction.id !== "string" || seen.has(interaction.id)) continue;
+        const decision = (interaction.resolution as { decision?: unknown } | undefined)?.decision;
+        if (decision !== "allow_once" && decision !== "allow_for_session" && decision !== "deny") continue;
+        const request = summarizeApproval(interaction.payload);
+        if (!request) continue;
+        seen.add(interaction.id);
+        past.push({
+          at: row.createdAt,
+          decision: decision === "deny" ? "deny" : "allow",
+          by: reviewedIds.has(interaction.id) ? "reviewer" : "user",
+          request,
+        });
+      }
+      return past;
+    } catch (error) {
+      bb.log.warn(`could not read ${threadId}'s decisions: ${errorText(error)}`);
+      return [];
     }
   }
 
@@ -365,7 +433,8 @@ export default async function plugin(bb: BbPluginApi) {
     context: {
       providerId: string;
       threadTitle: string | null;
-      userRequest: string | null;
+      messages: string[];
+      past: PastDecision[];
       threadModel: string | null;
       threadReasoningLevel: string | null;
     },
@@ -376,9 +445,20 @@ export default async function plugin(bb: BbPluginApi) {
     for (const bad of [...allow.errors, ...deny.errors]) bb.log.warn(`ignoring unparseable rule: ${bad}`);
     const ruled = applyRules(request, allow.rules, deny.rules);
     if (ruled) return { decision: ruled.decision, by: "rule", reason: `Matches rule ${ruled.rule.source}` };
+    const precedents = findPrecedents(request, context.past);
+    if (precedents.exactUser?.decision === "allow") {
+      return { decision: "allow", by: "precedent", reason: "You allowed this same request earlier in this thread." };
+    }
     const choice = await readReviewerChoice();
     if (choice.kind === "rules-only") return { decision: "ask", by: "rule", reason: "No rule covers it and the model reviewer is off." };
-    const prompt = buildReviewerPrompt(request, { ...context, cwd: request.cwd });
+    const prompt = buildReviewerPrompt(request, {
+      providerId: context.providerId,
+      threadTitle: context.threadTitle,
+      cwd: request.cwd,
+      user: selectUserContext(context.messages, request),
+      precedents: precedents.similar,
+    }, config.reviewerPolicy);
+    bb.log.info(`review prompt: ${prompt.length} chars, ${context.messages.length} user messages, ${precedents.similar.length} precedents`);
     try {
       const target =
         choice.kind === "model"
@@ -396,9 +476,11 @@ export default async function plugin(bb: BbPluginApi) {
     const stored = await readStored(threadId);
     const counts = { ...(stored.counts ?? { allow: 0, deny: 0, ask: 0 }) };
     counts[entry.decision] += 1;
+    const reviewedIds = stored.reviewedIds ?? [];
     await writeStored(threadId, {
       counts,
       recent: [entry, ...(stored.recent ?? [])].slice(0, RECENT_LIMIT),
+      reviewedIds: entry.decision === "ask" ? reviewedIds : [entry.interactionId, ...reviewedIds].slice(0, REVIEWED_IDS_LIMIT),
       reviewing: null,
     });
   }
@@ -422,7 +504,8 @@ export default async function plugin(bb: BbPluginApi) {
     const verdict = await decide(request, thread, {
       providerId: thread.providerId,
       threadTitle: thread.title,
-      userRequest: turn.text,
+      messages: turn.messages,
+      past: await pastDecisions(thread.id, new Set(scope.stored.reviewedIds ?? [])),
       threadModel: turn.model,
       threadReasoningLevel: turn.reasoningLevel,
     });

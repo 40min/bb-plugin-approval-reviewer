@@ -67,6 +67,10 @@ In a thread you see:
 - a **Reviewer** segment above the composer with who reviews, every decision
   and its reason, and a per-thread Default / On / Off switch.
 
+To store the pre-screen key without pasting it, put it in a dotenv file on the
+BB server and run `bb approval-reviewer set-decision-key /abs/path/.env
+OPENROUTER_API_KEY`; the value is never printed.
+
 `bb approval-reviewer status`, `on|off|default` and
 `reviewer <provider>/<model> | same-as-thread | rules-only` do the same from a
 terminal.

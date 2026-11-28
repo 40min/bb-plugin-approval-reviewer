@@ -8,7 +8,7 @@
 // explained to the agent with a steer message, because bb's deny carries no
 // reason. Every decision is kept in the thread's plugin metadata for the
 // context-row segment, the CLI and the skill.
-import { writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import {
@@ -764,7 +764,7 @@ export default async function plugin(bb: BbPluginApi) {
         return {
           decision: "allow",
           by: "decision-model",
-          reason: `${defaults?.label ?? "Decision model"} rated it safe (needs review: ${needsHuman.toFixed(2)}).`,
+          reason: `${model} rated it safe (needs review: ${needsHuman.toFixed(2)}).`,
         };
       }
       return null;
@@ -1064,6 +1064,7 @@ export default async function plugin(bb: BbPluginApi) {
     "  bb approval-reviewer trace [--thread <id>|--all] [--limit 20] [--json]   Recent decisions with every stage and its timing",
     "  bb approval-reviewer stats [--since 7d] [--json]       What decided how often, latency, the pre-screen's threshold evidence",
     "  bb approval-reviewer export <file.jsonl> [--since 30d]  Full traces (context sent, prompts, outcomes) on the BB server machine",
+    "  bb approval-reviewer set-decision-key <env-file> [VAR]  Store the pre-screen API key from a dotenv file on the BB server (default VAR: OPENROUTER_API_KEY); the value is never printed",
     "Without --thread the current thread (BB_THREAD_ID) is used.",
   ].join("\n");
 
@@ -1089,6 +1090,11 @@ export default async function plugin(bb: BbPluginApi) {
       { name: "off", summary: "Leave this thread's approvals to the user", usage: "bb approval-reviewer off [--thread <id>]" },
       { name: "default", summary: "Follow the plugin defaults for this thread", usage: "bb approval-reviewer default [--thread <id>]" },
       { name: "check", summary: "Which rule decides a command", usage: 'bb approval-reviewer check "<command>"' },
+      {
+        name: "set-decision-key",
+        summary: "Store the pre-screen API key from a dotenv file on the BB server; the value is never printed",
+        usage: "bb approval-reviewer set-decision-key <env-file> [VAR]",
+      },
       { name: "trace", summary: "Recent decisions with every stage and its timing", usage: "bb approval-reviewer trace [--thread <id>|--all] [--limit 20] [--json]" },
       { name: "stats", summary: "Counts, latency and pre-screen threshold evidence", usage: "bb approval-reviewer stats [--since 7d] [--json]" },
       { name: "export", summary: "Write full traces as JSONL on the BB server machine", usage: "bb approval-reviewer export <file.jsonl> [--since 30d]" },
@@ -1127,6 +1133,21 @@ export default async function plugin(bb: BbPluginApi) {
           }
           const result = applyRules(request, parseRules(config.allowRules).rules, []);
           return out(result, result ? `${result.decision} by ${result.rule.source}` : "No rule matches; the model reviewer decides.");
+        }
+        case "set-decision-key": {
+          const [file, variable = "OPENROUTER_API_KEY"] = operands;
+          if (!file || !file.startsWith("/")) return { exitCode: 1, stderr: "Pass an absolute path to a dotenv file on the BB server machine." };
+          let text: string;
+          try {
+            text = readFileSync(file, "utf8");
+          } catch (error) {
+            return { exitCode: 1, stderr: `Could not read ${file}: ${errorText(error)}` };
+          }
+          const match = new RegExp(`^\\s*(?:export\\s+)?${variable.replace(/[^A-Za-z0-9_]/g, "")}\\s*=\\s*(.*)$`, "m").exec(text);
+          const value = match?.[1]?.trim().replace(/^(["'])(.*)\1$/, "$2") ?? "";
+          if (!value) return { exitCode: 1, stderr: `${variable} is missing or empty in ${file}.` };
+          await settings.experimental_set({ decisionApiKey: value });
+          return out({ stored: true, variable, length: value.length }, `Stored ${variable} as the decision model API key (${value.length} characters).`);
         }
         case "trace": {
           const limitFlag = operands.indexOf("--limit");

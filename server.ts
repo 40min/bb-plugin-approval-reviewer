@@ -199,10 +199,11 @@ export default async function plugin(bb: BbPluginApi) {
       type: "select",
       label: "Fast pre-screen (decision model)",
       description:
-        "Optional. A decision model answers in about 0.1–2 s whether a request needs a person. When it is confident the request is safe, it is allowed right away; everything else still goes to the reviewer model. It never denies. Needs an API key from that vendor; the request and your relevant messages are sent to it.",
-      options: ["off", "typesafe-jev", "perplexity-decider", "subq-snap", "custom"],
+        "Optional. A decision model answers in about 0.1–2 s whether a request needs a person. When it is confident the request is safe, it is allowed right away; everything else still goes to the reviewer model. It never denies. OpenRouter gives one key and one API for every decision model (TypeSafe Jev, Perplexity Decider, OpenAI, Google, Microsoft…). The request and your relevant messages are sent to that service.",
+      options: ["off", "openrouter", "typesafe-jev", "perplexity-decider", "subq-snap", "custom"],
       experimental_optionLabels: {
         off: "Off",
+        openrouter: "OpenRouter (recommended)",
         "typesafe-jev": "TypeSafe Jev",
         "perplexity-decider": "Perplexity Decider",
         "subq-snap": "SubQ Snap",
@@ -214,7 +215,8 @@ export default async function plugin(bb: BbPluginApi) {
     decisionModel: {
       type: "string",
       label: "Decision model id",
-      description: "Empty uses the vendor's default: jev-1.14.0, pplx-decider-latest or subq-snap.",
+      description:
+        "Empty uses the default: typesafe/jev-1.14 on OpenRouter, jev-1.14.0, pplx-decider-latest or subq-snap direct. On OpenRouter any decision model id works, e.g. perplexity/pplx-decider-v1.2 or the free perplexity/pplx-decider-v1.3:free.",
       default: "",
     },
     decisionUrl: {

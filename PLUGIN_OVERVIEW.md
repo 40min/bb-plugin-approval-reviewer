@@ -21,7 +21,7 @@ A row under the thread header shows what the reviewer is checking, and why it le
 
 ## Speed
 
-The reviewer thread stays warm between requests, so after the first review a decision takes about 3 to 5 seconds. With your own API key you can add a decision model (TypeSafe Jev, Perplexity Decider, SubQ Snap or a compatible endpoint) as a pre-screen: it allows clearly safe requests in about a tenth of a second and passes everything else to the reviewer model. It never denies.
+The reviewer thread stays warm between requests, so after the first review a decision takes about 3 to 5 seconds. With your own API key you can add a decision model as a pre-screen, through OpenRouter (one key for TypeSafe Jev, Perplexity Decider and dozens more) or directly: it allows clearly safe requests in about a tenth of a second and passes everything else to the reviewer model. It never denies.
 
 ## Requirements
 

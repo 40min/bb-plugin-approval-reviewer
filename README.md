@@ -38,8 +38,10 @@ reviewer settles it the way Claude Code and Codex Auto do:
    The reviewer thread stays warm for the next request from the same thread
    (replaced every 20 requests or when you change the model), so after the
    first review a decision takes about 3–5 s instead of 8–16 s.
-   **Optional fast pre-screen.** A decision model (TypeSafe Jev, Perplexity
-   Decider, SubQ Snap or any Jev-compatible endpoint, with your API key)
+   **Optional fast pre-screen.** A decision model (through OpenRouter with one
+   key for all of them, such as `typesafe/jev-1.14` or the free
+   `perplexity/pplx-decider-v1.3:free`; or TypeSafe Jev, Perplexity Decider,
+   SubQ Snap or any Jev-compatible endpoint directly)
    answers in about 0.1–2 s whether a request needs a person. When it is
    confident the request is safe, the request is allowed right away;
    otherwise the reviewer model decides as above. It never denies, and it is

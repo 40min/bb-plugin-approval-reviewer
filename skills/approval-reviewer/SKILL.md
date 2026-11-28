@@ -58,8 +58,9 @@ Without `--thread` the current thread (`BB_THREAD_ID`) is used.
    again without the model ("by precedent"). The policy part of the prompt is
    the "Reviewer instructions" setting.
    The reviewer runs in a warm hidden thread per reviewed thread, reused for
-   up to 20 requests. An optional decision-model pre-screen (Jev, Perplexity
-   Decider, SubQ Snap or a custom Jev-compatible endpoint) may allow a request
+   up to 20 requests. An optional decision-model pre-screen (OpenRouter's
+   decisions API, or Jev, Perplexity Decider, SubQ Snap or a custom
+   Jev-compatible endpoint directly) may allow a request
    it rates clearly safe ("by decision-model"); it never denies.
 3. A timeout, error or unreadable answer leaves the request to the user.
 

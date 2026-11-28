@@ -193,4 +193,7 @@ test("decision pre-screen: request carries the action and user words as data; re
   assert.equal(readNeedsHuman({ answers: { needs_human: { type: "noul", noul: 0.03 } } }), 0.03);
   assert.equal(readNeedsHuman({ answers: { needs_human: { noul: 1.7 } } }), null);
   assert.equal(readNeedsHuman({ error: "x" }), null);
+  assert.equal(readNeedsHuman({ answers: { needs_human: { type: "refusal", reason: "policy" } } }), null);
+  assert.equal(DECISION_PRESETS.openrouter.url, "https://openrouter.ai/api/alpha/decisions");
+  assert.equal(DECISION_PRESETS.openrouter.model, "typesafe/jev-1.14");
 });

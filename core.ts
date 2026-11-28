@@ -639,9 +639,10 @@ export function userAskedFor(rule: Rule, messagesNewestFirst: readonly string[])
 // Fast pre-screen with a decision model (Jev-style API: state + typed questions).
 // It may only allow; anything it is not sure about goes to the LLM reviewer.
 
-export type DecisionPreset = "typesafe-jev" | "perplexity-decider" | "subq-snap" | "custom";
+export type DecisionPreset = "openrouter" | "typesafe-jev" | "perplexity-decider" | "subq-snap" | "custom";
 
 export const DECISION_PRESETS: Record<Exclude<DecisionPreset, "custom">, { url: string; model: string; label: string }> = {
+  openrouter: { url: "https://openrouter.ai/api/alpha/decisions", model: "typesafe/jev-1.14", label: "OpenRouter" },
   "typesafe-jev": { url: "https://api.typesafe.ai/v1/systemone", model: "jev-1.14.0", label: "TypeSafe Jev" },
   "perplexity-decider": { url: "https://api.perplexity.ai/v1/decisions", model: "pplx-decider-latest", label: "Perplexity Decider" },
   "subq-snap": { url: "https://api.subq.ai/v1/systemone", model: "subq-snap", label: "SubQ Snap" },

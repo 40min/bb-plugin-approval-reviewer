@@ -49,5 +49,32 @@
   },
   "scripts": {
     "test": "node --experimental-strip-types --test core.test.mjs"
-  }
+  },
+  "keywords": [
+    "bb-plugin",
+    "approvals",
+    "auto-approve",
+    "permissions",
+    "auto-mode",
+    "reviewer",
+    "guardrails",
+    "human-in-the-loop",
+    "acp",
+    "rules"
+  ],
+  "bbMarketplace": {
+    "category": "security",
+    "secondaryCategories": [
+      "agents-and-providers"
+    ],
+    "screenshots": [
+      "./screenshots/thread-segment.png",
+      "./screenshots/settings.png"
+    ]
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/architawr/bb-plugin-approval-reviewer.git"
+  },
+  "license": "MIT"
 }

@@ -105,7 +105,9 @@ test("precedents: the user's exact earlier decision, and similar ones newest fir
   ];
   const found = findPrecedents(command("git push origin main"), past);
   assert.equal(found.exactUser.decision, "deny");
-  assert.deepEqual(found.similar.map((entry) => entry.at), [4, 2, 1]);
+  assert.deepEqual(found.similar.map((entry) => entry.at), [4, 1]);
+  const exactReviewer = findPrecedents(command("git push --tags"), past);
+  assert.deepEqual(exactReviewer.similar.map((entry) => entry.at), [4, 2, 1]);
   assert.equal(findPrecedents(command("ls"), past).exactUser, null);
 });
 

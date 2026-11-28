@@ -303,7 +303,7 @@ export function buildReviewerPrompt(request: RequestSummary, context: ReviewCont
     request.network ? "Requests network access." : null,
     ...request.details,
     "",
-    'Reply with one line of JSON and nothing else: {"decision":"allow"|"deny"|"ask","reason":"<one short sentence for the agent and the user>"}',
+    'Reply with one line of JSON and nothing else: {"decision":"allow"|"deny"|"ask","reason":"<one short sentence for the agent and the user>"}. The decision field is what takes effect, so the reason must agree with it.',
   ];
   return lines.filter((line): line is string => line !== null).join("\n");
 }
@@ -547,8 +547,12 @@ function programs(request: RequestSummary): string[] {
 }
 
 /**
- * Earlier decisions in this thread about the same request (`exact`) or the
- * same program or tool (`similar`, newest first, at most five).
+ * Earlier decisions in this thread: the user's own on the same request
+ * (`exactUser`), and for the prompt (`similar`, newest first, at most five)
+ * the user's decisions on the same program or tool plus any decision on the
+ * very same request. The reviewer's own decisions on merely similar requests
+ * are left out: a denied chain like `docker ps; sudo …` says nothing about
+ * `docker ps` alone and only confuses the model.
  */
 export function findPrecedents(
   request: RequestSummary,
@@ -559,7 +563,10 @@ export function findPrecedents(
   const exactUser = sorted.find((entry) => entry.by === "user" && same(entry.request)) ?? null;
   const mine = programs(request);
   const similar = sorted
-    .filter((entry) => same(entry.request) || programs(entry.request).some((program) => mine.includes(program)))
+    .filter((entry) =>
+      same(entry.request) ||
+      (entry.by === "user" && programs(entry.request).some((program) => mine.includes(program))),
+    )
     .slice(0, CONTEXT_LIMITS.precedents);
   return { exactUser, similar };
 }

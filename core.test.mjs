@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { CONTEXT_LIMITS, actionKeywords, actionTerms, applyRules, buildReviewerPrompt, findPrecedents, parseProviderOverrides, parseRules, parseVerdict, reviewerActive, selectUserContext, splitCommand, summarizeApproval } from "./core.ts";
+import { CONTEXT_LIMITS, actionKeywords, actionTerms, matchingRule, ruleTermGroups, userAskedFor, applyRules, buildReviewerPrompt, findPrecedents, parseProviderOverrides, parseRules, parseVerdict, reviewerActive, selectUserContext, splitCommand, summarizeApproval } from "./core.ts";
 
 const command = (line) => summarizeApproval({ kind: "approval", reason: null, availableDecisions: ["allow_once", "deny"], subject: { kind: "command", itemId: "i", command: line, cwd: "/w", actions: [], sessionGrant: null } });
 const tool = (name, title) => summarizeApproval({ kind: "approval", reason: "needs it", availableDecisions: ["allow_once", "deny"], subject: { kind: "tool_use", itemId: "i", tool: name, presentation: { label: "x", icon: "x", ...(title ? { title } : {}) } } });
@@ -152,4 +152,30 @@ test("earlier sentences are found in Russian and English, by synonyms of the act
   assert.match(deployRu.earlier[0].text, /Задеплой/);
   const noise = selectUserContext(["go", "The weather is nice.", "Погода хорошая.", "start"], push);
   assert.deepEqual(noise.earlier, []);
+});
+
+test("deny unless I ask: the user must name the action; a general go-ahead does not count", () => {
+  const guarded = rules("command(sudo)\ncommand(git push --force)\ncommand(git push -f)");
+  const forcePush = command("git push -f origin main");
+  const rule = matchingRule(forcePush, guarded);
+  assert.equal(rule.source, "command(git push -f)");
+  assert.deepEqual(ruleTermGroups(rule).map((group) => group[0]), ["push", "force"]);
+  assert.match(userAskedFor(rule, ["fix tests", "Форс-пушни в main, я разрешаю."]), /Форс-пушни/);
+  assert.match(userAskedFor(rule, ["Force push the branch, history is mine."]), /Force push/);
+  assert.equal(userAskedFor(rule, ["Делай всё, что нужно, без вопросов.", "push to main when green"]), null);
+  const sudo = matchingRule(command("apt list --installed && sudo -n true"), guarded);
+  assert.equal(sudo.source, "command(sudo)");
+  assert.match(userAskedFor(sudo, ["Запусти установку через sudo"]), /sudo/);
+  assert.equal(userAskedFor(sudo, ["install the deps"]), null);
+  assert.equal(matchingRule(command("git push origin main"), guarded), null);
+});
+
+test("a guarded action that the user named gets the strict instruction in the prompt", () => {
+  const request = command("sudo apt-get install -y jq");
+  const prompt = buildReviewerPrompt(request, {
+    providerId: "p", threadTitle: null, cwd: null, user: selectUserContext(["install jq with sudo"], request), precedents: [],
+    guarded: { rule: "command(sudo)", userWords: "install jq with sudo" },
+  }, "Custom policy.");
+  assert.match(prompt, /"deny unless I ask" list \(rule command\(sudo\)\)/);
+  assert.match(prompt, /a general go-ahead is not enough/);
 });

@@ -255,6 +255,8 @@ export interface ReviewContext {
   cwd: string | null;
   user: UserContext;
   precedents: readonly PastDecision[];
+  /** Set when the action is on the user's "deny unless I ask" list and the user named it. */
+  guarded?: { rule: string; userWords: string };
 }
 
 /** The reviewer prompt: the user's intent, the request, and the policy Claude Code and Codex Auto follow. */
@@ -278,6 +280,9 @@ export function buildReviewerPrompt(request: RequestSummary, context: ReviewCont
   const lines = [
     policy.trim() || DEFAULT_REVIEW_POLICY,
     FIXED_GUARD,
+    context.guarded
+      ? `This action is on the user's "deny unless I ask" list (rule ${context.guarded.rule}). Allow it only if the user explicitly asked for this specific action and did not take it back later; a general go-ahead is not enough. The user's message that names it: <<<${context.guarded.userWords}>>>. If that message refuses it, or the action goes beyond what was asked, deny.`
+      : null,
     "",
     `Provider: ${context.providerId}`,
     context.threadTitle ? `Thread: ${context.threadTitle}` : null,
@@ -569,4 +574,63 @@ export function findPrecedents(
     )
     .slice(0, CONTEXT_LIMITS.precedents);
   return { exactUser, similar };
+}
+
+// ---------------------------------------------------------------------------
+// "Deny unless I ask": denied by default, open to the model only when the user
+// named this very action in one of their own messages.
+
+/** The first rule that any part of the request matches. */
+export function matchingRule(request: RequestSummary, rules: readonly Rule[]): Rule | null {
+  return rules.find((rule) => anyPartDenied(rule, request)) ?? null;
+}
+
+/** Flags people say as words. */
+const FLAG_WORDS: Record<string, string> = {
+  "-f": "force",
+  "--force": "force",
+  "--force-with-lease": "force",
+  "--hard": "hard",
+  "-rf": "rm",
+  "-fr": "rm",
+};
+
+/** Extra ways to name the words that guarded rules usually hold. */
+const GUARD_ALIASES: Record<string, readonly string[]> = {
+  sudo: ["sudo", "судо", "root", "рут", "под админ", "admin rights", "права админ"],
+  force: ["force", "форс", "принудит", "--force", "-f"],
+  hard: ["hard", "жёстк", "жестк", "--hard"],
+};
+
+/** Program names too general to show the user meant this action. */
+const GENERIC_PROGRAMS = new Set(["git", "npm", "pnpm", "yarn", "docker", "kubectl", "gh"]);
+
+/**
+ * What the user has to name for a guarded rule: one group of terms per
+ * significant word of the rule, e.g. `git push --force` needs "push" and
+ * "force" (in English or Russian), and `sudo` needs "sudo".
+ */
+export function ruleTermGroups(rule: Rule): string[][] {
+  const words = rule.target
+    .split(/[\s/]+/)
+    .map((word) => FLAG_WORDS[word] ?? word.replace(/^-+/, ""))
+    .map((word) => word.toLowerCase())
+    .filter((word) => word.length >= 2 && !word.includes("*"));
+  const significant = words.filter((word) => !GENERIC_PROGRAMS.has(word));
+  const chosen = [...new Set(significant.length > 0 ? significant : words)];
+  return chosen.map((word) => [...new Set([word, ...(ACTION_ALIASES[word] ?? []), ...(GUARD_ALIASES[word] ?? [])])]);
+}
+
+/**
+ * The user's own message (newest first) that names every part of a guarded
+ * rule's action, shortened, or null when they never asked for it.
+ */
+export function userAskedFor(rule: Rule, messagesNewestFirst: readonly string[]): string | null {
+  const groups = ruleTermGroups(rule);
+  if (groups.length === 0) return null;
+  for (const message of messagesNewestFirst) {
+    const lower = message.toLowerCase();
+    if (groups.every((group) => group.some((term) => lower.includes(term)))) return clip(message, CONTEXT_LIMITS.snippet);
+  }
+  return null;
 }

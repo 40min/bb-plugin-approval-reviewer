@@ -12,6 +12,8 @@ import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import {
   applyRules,
+  matchingRule,
+  userAskedFor,
   DEFAULT_REVIEW_POLICY,
   buildReviewerPrompt,
   findPrecedents,
@@ -160,12 +162,20 @@ export default async function plugin(bb: BbPluginApi) {
       experimental_multiline: true,
       default: "command(git status)\ncommand(git diff)\ncommand(git log)\ncommand(ls)\nmcp(bb-bridge/*)",
     },
+    guardedRules: {
+      type: "string",
+      label: "Deny unless I ask",
+      description:
+        "Same syntax. Denied by default, but allowed when you ask for this very action in the thread, e.g. \"run it with sudo\" or \"форс-пушни в main\". Your message has to name the action; a general go-ahead does not count. Always allow rules do not cover these.",
+      experimental_multiline: true,
+      default: "command(sudo)\ncommand(git push --force)\ncommand(git push -f)",
+    },
     denyRules: {
       type: "string",
       label: "Always deny",
-      description: "Same syntax. Deny beats allow and the model; any part of a chained command matching denies it.",
+      description: "Same syntax. Never allowed, whatever you say in the thread. Deny beats every other rule and the model; any part of a chained command matching denies it.",
       experimental_multiline: true,
-      default: "command(sudo)\ncommand(rm -rf /)\ncommand(git push --force)\ncommand(git push -f)",
+      default: "command(rm -rf /)",
     },
     reviewerPolicy: {
       type: "string",
@@ -442,21 +452,41 @@ export default async function plugin(bb: BbPluginApi) {
     const config = await settings.get();
     const allow = parseRules(config.allowRules);
     const deny = parseRules(config.denyRules);
-    for (const bad of [...allow.errors, ...deny.errors]) bb.log.warn(`ignoring unparseable rule: ${bad}`);
-    const ruled = applyRules(request, allow.rules, deny.rules);
-    if (ruled) return { decision: ruled.decision, by: "rule", reason: `Matches rule ${ruled.rule.source}` };
+    const guardedRules = parseRules(config.guardedRules);
+    for (const bad of [...allow.errors, ...deny.errors, ...guardedRules.errors]) bb.log.warn(`ignoring unparseable rule: ${bad}`);
+    const hard = matchingRule(request, deny.rules);
+    if (hard) return { decision: "deny", by: "rule", reason: `Matches rule ${hard.source}` };
+    const guardedRule = matchingRule(request, guardedRules.rules);
+    let guarded: { rule: string; userWords: string } | undefined;
+    if (guardedRule) {
+      const userWords = userAskedFor(guardedRule, context.messages);
+      if (!userWords) {
+        return { decision: "deny", by: "rule", reason: `Matches rule ${guardedRule.source}, denied unless you ask for it in this thread` };
+      }
+      guarded = { rule: guardedRule.source, userWords };
+    } else {
+      const ruled = applyRules(request, allow.rules, []);
+      if (ruled) return { decision: ruled.decision, by: "rule", reason: `Matches rule ${ruled.rule.source}` };
+    }
     const precedents = findPrecedents(request, context.past);
     if (precedents.exactUser?.decision === "allow") {
       return { decision: "allow", by: "precedent", reason: "You allowed this same request earlier in this thread." };
     }
     const choice = await readReviewerChoice();
-    if (choice.kind === "rules-only") return { decision: "ask", by: "rule", reason: "No rule covers it and the model reviewer is off." };
+    if (choice.kind === "rules-only") {
+      return {
+        decision: "ask",
+        by: "rule",
+        reason: guarded ? `You asked for an action on your "deny unless I ask" list (${guarded.rule}); the model reviewer is off, so you decide.` : "No rule covers it and the model reviewer is off.",
+      };
+    }
     const prompt = buildReviewerPrompt(request, {
       providerId: context.providerId,
       threadTitle: context.threadTitle,
       cwd: request.cwd,
       user: selectUserContext(context.messages, request),
       precedents: precedents.similar,
+      ...(guarded ? { guarded } : {}),
     }, config.reviewerPolicy);
     bb.log.info(`review prompt: ${prompt.length} chars, ${context.messages.length} user messages, ${precedents.similar.length} precedents`);
     try {
@@ -654,11 +684,17 @@ export default async function plugin(bb: BbPluginApi) {
           const line = operands.join(" ").trim();
           if (!line) break;
           const config = await settings.get();
-          const result = applyRules(
-            { kind: "command", headline: line, command: line, cwd: null, tool: null, paths: [], network: false, details: [] },
-            parseRules(config.allowRules).rules,
-            parseRules(config.denyRules).rules,
-          );
+          const request: RequestSummary = { kind: "command", headline: line, command: line, cwd: null, tool: null, paths: [], network: false, details: [] };
+          const hard = matchingRule(request, parseRules(config.denyRules).rules);
+          if (hard) return out({ decision: "deny", rule: hard.source }, `deny by ${hard.source} (always)`);
+          const guardedRule = matchingRule(request, parseRules(config.guardedRules).rules);
+          if (guardedRule) {
+            return out(
+              { decision: "deny-unless-asked", rule: guardedRule.source },
+              `deny by ${guardedRule.source} unless the user asks for it in the thread; then the model decides`,
+            );
+          }
+          const result = applyRules(request, parseRules(config.allowRules).rules, []);
           return out(result, result ? `${result.decision} by ${result.rule.source}` : "No rule matches; the model reviewer decides.");
         }
         case "reviewer": {

@@ -34,7 +34,10 @@ Without `--thread` the current thread (`BB_THREAD_ID`) is used.
 
 ## How it decides
 
-1. Deny rules, then allow rules from the plugin settings. Rules are
+1. Rules from the plugin settings: "Always deny" (never allowed), then "Deny
+   unless I ask" (denied unless one of the user's own messages names the
+   action, e.g. "run it with sudo"; then the model checks the request), then
+   "Always allow". Rules are
    `command(<prefix>)`, `tool(<glob>)`, `mcp(<server>/<tool glob>)`,
    `file(<path glob>)`. A chained command is allowed only if every part is
    allowed and denied if any part is denied; commands that hide execution

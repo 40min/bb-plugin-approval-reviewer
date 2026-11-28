@@ -4,10 +4,19 @@ Auto mode for every provider. When an agent in a BB thread asks for approval
 (a command, a file write, a tool or MCP call, a permission grant), the
 reviewer settles it the way Claude Code and Codex Auto do:
 
-1. **Rules.** Your deny rules, then your allow rules: `command(git status)`,
-   `tool(read_*)`, `mcp(github/*)`, `file(/tmp/*)`. A chained command runs
-   only if every part is allowed; any denied part denies it; commands that
-   hide execution (`$(...)`, backticks, `eval`) need an exact rule.
+1. **Rules.** Three lists with one syntax: `command(git status)`,
+   `tool(read_*)`, `mcp(github/*)`, `file(/tmp/*)`.
+   - **Always deny** (`rm -rf /`): never allowed, whatever you say.
+   - **Deny unless I ask** (`sudo`, `git push --force`, `git push -f`): denied
+     unless one of your own messages in the thread names this action, such as
+     "run it with sudo" or «форс-пушни в main». Then the model checks that you
+     really asked for it; a general go-ahead does not count.
+   - **Always allow** (`git status`, `ls`, BB's own tools…): allowed without
+     the model; never covers a "deny unless I ask" action.
+
+   A chained command runs only if every part is allowed; any denied part
+   denies it; commands that hide execution (`$(...)`, backticks, `eval`) need
+   an exact rule.
 2. **Model.** A second model judges the request against your latest message:
    routine reversible work is allowed, destructive or unrequested work is
    denied, unclear work is left to you. Pick the model in the plugin's
@@ -59,7 +68,8 @@ terminal.
 | Also review what a provider's own Auto escalates | Off |
 | Per-provider overrides | none (`providerId=on|off` per line) |
 | Always allow | `git status`, `git diff`, `git log`, `ls`, `mcp(bb-bridge/*)` |
-| Always deny | `sudo`, `rm -rf /`, `git push --force`, `git push -f` |
+| Deny unless I ask | `sudo`, `git push --force`, `git push -f` |
+| Always deny | `rm -rf /` |
 | Reviewer (own section) | A separate model: Claude Code · Haiku 5.5 · Low; or the thread's own model; or rules only |
 | Reviewer instructions | The Claude Code / Codex Auto policy; edit it, or clear it to restore the default |
 | Reviewer timeout | 60 s |

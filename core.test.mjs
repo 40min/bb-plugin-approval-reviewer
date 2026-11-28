@@ -30,6 +30,9 @@ test("command rules: every part must be allowed, any part denied wins, hidden ex
   assert.equal(applyRules(command("git status && rm -rf /"), allow, deny)?.decision, "deny");
   assert.equal(applyRules(command("git log $(whoami)"), allow, deny), null);
   assert.equal(applyRules(command("gitx status"), allow, deny), null);
+  const split = rules("command(git status)\ncommand(git diff)");
+  assert.equal(applyRules(command("git status && git diff"), split, [])?.decision, "allow");
+  assert.equal(applyRules(command("git status && git push"), split, []), null);
   assert.equal(splitCommand("echo `id`"), null);
   assert.deepEqual(splitCommand("a; b || c"), ["a", "b", "c"]);
 });

@@ -236,6 +236,14 @@ export function applyRules(
 ): { decision: "allow" | "deny"; rule: Rule } | null {
   const denied = deny.find((rule) => anyPartDenied(rule, request));
   if (denied) return { decision: "deny", rule: denied };
+  if (request.command !== null) {
+    const parts = splitCommand(request.command);
+    if (parts !== null && parts.length > 1) {
+      const covering = parts.map((part) => allow.find((rule) => rule.action === "command" && commandMatches(rule.target, part)));
+      if (covering.every((rule) => rule !== undefined)) return { decision: "allow", rule: covering[0]! };
+      return null;
+    }
+  }
   const allowed = allow.find((rule) => ruleMatches(rule, request));
   if (allowed) return { decision: "allow", rule: allowed };
   return null;

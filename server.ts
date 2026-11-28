@@ -229,7 +229,7 @@ export default async function plugin(bb: BbPluginApi) {
         const data = row.data as Record<string, unknown>;
         const mode = (data.execution as { permissionMode?: unknown } | undefined)?.permissionMode;
         if (permissionMode === null && (mode === "accept-edits" || mode === "auto" || mode === "full")) permissionMode = mode;
-        if (data.initiator !== "user") continue;
+        if (data.initiator !== "user" || typeof data.originPluginId === "string") continue;
         const input = Array.isArray(data.input) ? (data.input as unknown[]) : [];
         const text = input
           .map((item) => {

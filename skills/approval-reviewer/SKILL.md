@@ -38,9 +38,12 @@ Without `--thread` the current thread (`BB_THREAD_ID`) is used.
    `file(<path glob>)`. A chained command is allowed only if every part is
    allowed and denied if any part is denied; commands that hide execution
    (`$(...)`, backticks, `eval`) only match an exact rule.
-2. Otherwise a headless model CLI on the BB server machine (`agy -p` by
-   default; `claude -p` or `codex exec` selectable) judges the request against
-   the user's latest message. It must be signed in on that machine.
+2. Otherwise a second model judges the request against the user's latest
+   message. By default that is Claude Haiku through BB's Claude Code provider,
+   run as a hidden, short-lived thread titled "Approval review" on the
+   reviewed thread's machine and deleted afterwards. Settings can pick another
+   BB provider and model, or `claude -p`, `codex exec` or `agy -p` on the BB
+   server machine (those must be signed in there).
 3. A timeout, error or unreadable answer leaves the request to the user.
 
 ## If you are an agent and your request was denied

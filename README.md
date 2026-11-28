@@ -8,10 +8,14 @@ reviewer settles it the way Claude Code and Codex Auto do:
    `tool(read_*)`, `mcp(github/*)`, `file(/tmp/*)`. A chained command runs
    only if every part is allowed; any denied part denies it; commands that
    hide execution (`$(...)`, backticks, `eval`) need an exact rule.
-2. **Model.** A headless CLI on the BB server machine (`agy -p` by default,
-   or `claude -p` / `codex exec`) judges the request against your latest
-   message: routine reversible work is allowed, destructive or unrequested
-   work is denied, unclear work is left to you.
+2. **Model.** A second model judges the request against your latest message:
+   routine reversible work is allowed, destructive or unrequested work is
+   denied, unclear work is left to you. By default it is Claude Haiku through
+   BB's own Claude Code provider, run as a hidden, short-lived thread on the
+   reviewed thread's machine, so it uses the sign-in BB already has (Account
+   Pooler included) and needs no separate login. Any other BB provider and
+   model works, and `claude -p`, `codex exec` or `agy -p` on the server are
+   options too.
 3. **You.** Anything the reviewer does not settle (no verdict, timeout, error,
    or "ask") stays a normal approval card.
 
@@ -39,8 +43,9 @@ decisions and why each was made.
 | Per-provider overrides | none (`providerId=on|off` per line) |
 | Always allow | `git status`, `git diff`, `git log`, `ls`, `mcp(bb-bridge/*)` |
 | Always deny | `sudo`, `rm -rf /`, `git push --force`, `git push -f` |
-| Reviewer model CLI | `agy` (must be signed in on the BB server machine) |
-| Reviewer model | `gemini-3.8-flash` |
+| Reviewer | A BB provider (hidden thread); or `claude -p`, `codex exec`, `agy -p` on the server; or off |
+| Reviewer provider | `claude-code` (pick one other than the reviewed agent's) |
+| Reviewer model | `claude-haiku-5-5` |
 | Reviewer timeout | 60 s |
 
 ## Development

@@ -79,30 +79,38 @@ const storedSchema = z
   .passthrough();
 type Stored = z.infer<typeof storedSchema>;
 
-type Reviewer = "agy" | "claude" | "codex";
+type CliReviewer = "agy-cli" | "claude-cli" | "codex-cli";
 
 /** Fixed argv per CLI; the prompt goes on stdin (or as agy's -p value). Never a shell. */
-function reviewerInvocation(reviewer: Reviewer, model: string, prompt: string, timeoutSeconds: number) {
+function reviewerInvocation(reviewer: CliReviewer, model: string, prompt: string, timeoutSeconds: number) {
   switch (reviewer) {
-    case "agy":
+    case "agy-cli":
       return {
         command: "agy",
         args: ["-p", prompt, "--mode", "plan", "--print-timeout", `${timeoutSeconds}s`, ...(model ? ["--model", model] : [])],
         stdin: null,
       };
-    case "claude":
+    case "claude-cli":
       return {
         command: "claude",
         args: ["-p", "--tools", "", "--no-session-persistence", "--output-format", "text", ...(model ? ["--model", model] : [])],
         stdin: prompt,
       };
-    case "codex":
+    case "codex-cli":
       return {
         command: "codex",
         args: ["exec", "--skip-git-repo-check", "--ephemeral", "-s", "read-only", ...(model ? ["-m", model] : []), "-"],
         stdin: prompt,
       };
   }
+}
+
+interface ReviewedThread {
+  id: string;
+  projectId: string;
+  environmentId: string | null;
+  providerId: string;
+  title: string | null;
 }
 
 function errorText(error: unknown): string {
@@ -155,23 +163,30 @@ export default async function plugin(bb: BbPluginApi) {
     },
     reviewer: {
       type: "select",
-      label: "Reviewer model CLI",
+      label: "Reviewer",
       description:
-        "Headless CLI on the BB server machine that judges requests no rule covers. It must be signed in there. Off leaves those requests to you.",
-      options: ["agy", "claude", "codex", "off"],
+        "Who judges requests no rule covers. A BB provider runs the review as a hidden, short-lived thread on the reviewed thread's machine, signed in the way BB signs in that provider (Account Pooler included). A CLI runs on the BB server machine and must be signed in there. Off leaves those requests to you.",
+      options: ["bb-provider", "claude-cli", "codex-cli", "agy-cli", "off"],
       experimental_optionLabels: {
-        agy: "Antigravity (agy -p)",
-        claude: "Claude Code (claude -p)",
-        codex: "Codex (codex exec)",
+        "bb-provider": "A BB provider (recommended)",
+        "claude-cli": "claude -p on the server",
+        "codex-cli": "codex exec on the server",
+        "agy-cli": "agy -p on the server",
         off: "Off: rules only",
       },
-      default: "agy",
+      default: "bb-provider",
+    },
+    reviewerProvider: {
+      type: "string",
+      label: "Reviewer provider",
+      description: "BB provider id for the BB provider reviewer, e.g. claude-code or codex. Pick one that is not the reviewed agent's provider, so a second model checks the first.",
+      default: "claude-code",
     },
     reviewerModel: {
       type: "string",
       label: "Reviewer model",
-      description: "Model id for that CLI, e.g. gemini-3.8-flash, claude-haiku-5-5. Empty uses the CLI's default.",
-      default: "gemini-3.8-flash",
+      description: "Model id for the reviewer, e.g. claude-haiku-5-5, claude-sonnet-5-5 or gpt-6-luna. Empty uses the provider's or CLI's default.",
+      default: "claude-haiku-5-5",
     },
     timeoutSeconds: {
       type: "number",
@@ -284,7 +299,7 @@ export default async function plugin(bb: BbPluginApi) {
     return threadState(threadId);
   }
 
-  function runReviewer(reviewer: Reviewer, model: string, prompt: string, timeoutSeconds: number): Promise<string> {
+  function runCliReviewer(reviewer: CliReviewer, model: string, prompt: string, timeoutSeconds: number): Promise<string> {
     const invocation = reviewerInvocation(reviewer, model, prompt, timeoutSeconds);
     const cwd = mkdtempSync(join(tmpdir(), "bb-approval-reviewer-"));
     return new Promise((resolve, reject) => {
@@ -301,8 +316,56 @@ export default async function plugin(bb: BbPluginApi) {
     });
   }
 
+  /**
+   * Runs the review as a hidden thread that BB owns: same machine and checkout as
+   * the reviewed thread, the chosen provider and model, BB's own sign-in. The
+   * thread is tied to the reviewed one and deleted afterwards.
+   */
+  async function runBbReviewer(
+    reviewed: ReviewedThread,
+    providerId: string,
+    model: string,
+    prompt: string,
+    timeoutSeconds: number,
+  ): Promise<string> {
+    if (!reviewed.environmentId) throw new Error("the reviewed thread has no environment to run the reviewer in");
+    const reviewer = await bb.sdk.threads.spawn({
+      projectId: reviewed.projectId,
+      providerId,
+      ...(model ? { model } : {}),
+      origin: "plugin",
+      originPluginId: PLUGIN_ID,
+      visibility: "hidden",
+      lifecycleOwnerThreadId: reviewed.id,
+      parentNotifications: "off",
+      permissionMode: "accept-edits",
+      title: "Approval review",
+      environment: { type: "reuse", environmentId: reviewed.environmentId },
+      prompt: `${prompt}\n\nAnswer from the information above only. Do not call any tools.`,
+    });
+    try {
+      const deadline = Date.now() + timeoutSeconds * 1000;
+      for (;;) {
+        const current = await bb.sdk.threads.get({ threadId: reviewer.id });
+        if (current.status === "error") throw new Error(`${providerId} reviewer thread failed`);
+        if (current.status === "idle") {
+          const { output } = await bb.sdk.threads.output({ threadId: reviewer.id });
+          if (output) return output;
+        }
+        if (Date.now() > deadline) throw new Error(`${providerId} reviewer gave no answer within ${timeoutSeconds}s`);
+        await new Promise((resolve) => setTimeout(resolve, 1000));
+      }
+    } finally {
+      await bb.sdk.threads.stop({ threadId: reviewer.id }).catch(() => {});
+      await bb.sdk.threads.delete({ threadId: reviewer.id, childThreadsConfirmed: true }).catch((error: unknown) => {
+        bb.log.warn(`could not delete reviewer thread ${reviewer.id}: ${errorText(error)}`);
+      });
+    }
+  }
+
   async function decide(
     request: RequestSummary,
+    reviewed: ReviewedThread,
     context: { providerId: string; threadTitle: string | null; userRequest: string | null },
   ): Promise<{ decision: Decision; by: ReviewRecord["by"]; reason: string }> {
     const config = await settings.get();
@@ -314,7 +377,11 @@ export default async function plugin(bb: BbPluginApi) {
     if (config.reviewer === "off") return { decision: "ask", by: "rule", reason: "No rule covers it and the model reviewer is off." };
     const prompt = buildReviewerPrompt(request, { ...context, cwd: request.cwd });
     try {
-      const output = await runReviewer(config.reviewer as Reviewer, config.reviewerModel.trim(), prompt, config.timeoutSeconds);
+      const model = config.reviewerModel.trim();
+      const output =
+        config.reviewer === "bb-provider"
+          ? await runBbReviewer(reviewed, config.reviewerProvider.trim() || "claude-code", model, prompt, config.timeoutSeconds)
+          : await runCliReviewer(config.reviewer as CliReviewer, model, prompt, config.timeoutSeconds);
       return { ...parseVerdict(output), by: "model" };
     } catch (error) {
       bb.log.warn(`reviewer failed: ${errorText(error)}`);
@@ -334,7 +401,7 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   async function review(
-    thread: { id: string; providerId: string; title: string | null },
+    thread: ReviewedThread,
     interaction: { id: string; status: string; payload: unknown },
   ) {
     if (interaction.status !== "pending") return;
@@ -349,7 +416,7 @@ export default async function plugin(bb: BbPluginApi) {
 
     const headline = request.headline.slice(0, 300);
     await writeStored(thread.id, { reviewing: { headline, startedAt: Date.now() } });
-    const verdict = await decide(request, { providerId: thread.providerId, threadTitle: thread.title, userRequest: turn.text });
+    const verdict = await decide(request, thread, { providerId: thread.providerId, threadTitle: thread.title, userRequest: turn.text });
 
     let decision = verdict.decision;
     if (decision === "allow" && !available.includes("allow_once")) decision = "ask";
@@ -400,11 +467,25 @@ export default async function plugin(bb: BbPluginApi) {
 
   bb.events.on("interaction.pending", async ({ thread, interaction }) => {
     const key = `${thread.id}:${interaction.id}`;
+    if (thread.originPluginId === PLUGIN_ID) {
+      if (interaction.payload.kind === "approval" && interaction.status === "pending") {
+        await bb.sdk.threads.interactions
+          .resolve({ threadId: thread.id, interactionId: interaction.id, resolution: { decision: "deny" } })
+          .catch(() => {});
+      }
+      return;
+    }
     if (inFlight.has(key)) return;
     inFlight.add(key);
     try {
       await review(
-        { id: thread.id, providerId: thread.providerId, title: thread.title ?? null },
+        {
+          id: thread.id,
+          projectId: thread.projectId,
+          environmentId: thread.environmentId,
+          providerId: thread.providerId,
+          title: thread.title ?? null,
+        },
         { id: interaction.id, status: interaction.status, payload: interaction.payload },
       );
     } catch (error) {

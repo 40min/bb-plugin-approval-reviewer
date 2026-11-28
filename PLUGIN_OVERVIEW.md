@@ -1,8 +1,9 @@
 # Approval Reviewer
 
 Auto mode for every provider. When an agent asks for approval, the reviewer
-checks your allow and deny rules, then asks a headless model whether the
-action fits what you asked for. Safe routine work runs, destructive or
+checks your allow and deny rules, then asks a second model (Claude Haiku
+through BB by default, or any provider you pick) whether the action fits what
+you asked for. Safe routine work runs, destructive or
 unrequested work is denied and the agent is told why, and anything unclear
 stays with you as a normal approval card.
 

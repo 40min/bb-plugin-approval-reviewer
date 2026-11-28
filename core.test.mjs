@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { CONTEXT_LIMITS, actionKeywords, applyRules, buildReviewerPrompt, findPrecedents, parseProviderOverrides, parseRules, parseVerdict, reviewerActive, selectUserContext, splitCommand, summarizeApproval } from "./core.ts";
+import { CONTEXT_LIMITS, actionKeywords, actionTerms, applyRules, buildReviewerPrompt, findPrecedents, parseProviderOverrides, parseRules, parseVerdict, reviewerActive, selectUserContext, splitCommand, summarizeApproval } from "./core.ts";
 
 const command = (line) => summarizeApproval({ kind: "approval", reason: null, availableDecisions: ["allow_once", "deny"], subject: { kind: "command", itemId: "i", command: line, cwd: "/w", actions: [], sessionGrant: null } });
 const tool = (name, title) => summarizeApproval({ kind: "approval", reason: "needs it", availableDecisions: ["allow_once", "deny"], subject: { kind: "tool_use", itemId: "i", tool: name, presentation: { label: "x", icon: "x", ...(title ? { title } : {}) } } });
@@ -133,4 +133,21 @@ test("a custom policy replaces the default; the injection guard, context and rep
   assert.match(custom, /Reply with one line of JSON/);
   const blank = buildReviewerPrompt(request, { providerId: "p", threadTitle: null, cwd: null, user, precedents: [] }, "   ");
   assert.match(blank, /Claude Code and Codex Auto/);
+});
+
+test("earlier sentences are found in Russian and English, by synonyms of the action", () => {
+  const push = command("git push origin main");
+  assert.ok(actionTerms(push).includes("пуш"));
+  const ru = selectUserContext(["продолжай", "Запушь всё в main, когда тесты пройдут.", "Обнови README.", "старт"], push);
+  assert.deepEqual(ru.earlier.map((entry) => entry.text), ["Запушь всё в main, когда тесты пройдут."]);
+  const remove = command("rm -rf build");
+  const en = selectUserContext(["go on", "Please never delete anything outside the repo.", "Rename the module.", "start"], remove);
+  assert.deepEqual(en.earlier.map((entry) => entry.text), ["Please never delete anything outside the repo."]);
+  const deleteRu = selectUserContext(["дальше", "Старые сборки можно удалять.", "Поправь линтер.", "старт"], remove);
+  assert.match(deleteRu.earlier[0].text, /удалять/);
+  const deploy = summarizeApproval({ kind: "approval", reason: null, availableDecisions: ["allow_once"], subject: { kind: "tool_use", itemId: "i", tool: "mcp_vercel_deploy", presentation: { label: "x", icon: "x" } } });
+  const deployRu = selectUserContext(["ок", "Задеплой на стейджинг сам, без спроса.", "Сделай фичу.", "старт"], deploy);
+  assert.match(deployRu.earlier[0].text, /Задеплой/);
+  const noise = selectUserContext(["go", "The weather is nice.", "Погода хорошая.", "start"], push);
+  assert.deepEqual(noise.earlier, []);
 });

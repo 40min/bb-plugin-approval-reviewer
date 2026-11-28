@@ -46,7 +46,9 @@ Without `--thread` the current thread (`BB_THREAD_ID`) is used.
    settings (or `bb approval-reviewer reviewer`) pick another BB provider and
    model, the reviewed thread's own model, or rules only.
    The model sees the user's latest message, the start of the first one, and
-   from the others only sentences about this action or about permission
+   from the others only sentences about this action or about permission, in
+   English or Russian (synonyms such as push / пуш, delete / удал, deploy /
+   деплой count)
    (about 6,000 characters in all), plus up to five earlier decisions on the
    same program or tool. Agent messages and tool output are never included.
    A request the user already allowed verbatim in this thread is allowed

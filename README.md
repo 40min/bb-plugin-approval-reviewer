@@ -19,7 +19,8 @@ reviewer settles it the way Claude Code and Codex Auto do:
    The model reads your own words, not the agent's: your latest message, the
    start of your first one, and from the messages in between only the
    sentences about this action or about permission ("you may push to main",
-   "never touch prod"), about 6,000 characters at most. Agent text and command
+   "never touch prod", «запушь в main», «старые сборки можно удалять»), in
+   English and Russian, about 6,000 characters at most. Agent text and command
    output are left out, so they cannot talk the reviewer into anything. It also
    sees up to five earlier decisions in the thread on the same program or tool.
    If you already allowed the very same request in this thread, it is allowed

@@ -387,8 +387,77 @@ export const CONTEXT_LIMITS = {
 } as const;
 
 /** Words that grant or withhold permission, in English and Russian. */
-const PERMISSION_CUE =
-  /\b(allow|allowed|go ahead|ok to|okay to|feel free|you may|you can|permission|approve|don'?t|do not|never|always|without asking|must not|forbid)\b|разреш|можешь|можно|не надо|нельзя|запрещ|без спроса|не трогай|не делай|всегда|никогда|согласую|одобр/i;
+const PERMISSION_CUE = new RegExp(
+  [
+    "\\b(allow|allowed|allowing|permit|permitted|permission|approve|approved|go ahead|go for it|ok to|okay to|fine to|feel free|you may|you can|you are free to|no need to ask|without asking|don'?t|do not|never|always|must not|mustn'?t|shouldn'?t|should not|not allowed|forbid|forbidden|avoid|hold off|wait for me|ask me first|only after)\\b",
+    "разреш|можешь|можно|не надо|не нужно|нельзя|запрещ|без спроса|не спрашивай|не трогай|не делай|не смей|всегда|никогда|согласу|одобр|давай|валяй|окей|не стоит|избегай|спроси меня|только после|подожди",
+  ].join("|"),
+  "i",
+);
+
+/**
+ * How people talk about common actions, in English and Russian. Values are
+ * lowercase stems matched as substrings, so "запушь", "пушить" and "pushed"
+ * all find "push". Keys are program names or subcommands from the request.
+ */
+const ACTION_ALIASES: Record<string, readonly string[]> = {
+  push: ["push", "пуш"],
+  commit: ["commit", "коммит", "закоммит"],
+  merge: ["merge", "мерж", "смерж", "влей", "слей"],
+  rebase: ["rebase", "ребейз"],
+  reset: ["reset", "ресет", "сброс", "откат"],
+  checkout: ["checkout", "switch", "переключ", "чекаут"],
+  branch: ["branch", "ветк"],
+  tag: ["tag", "тег"],
+  release: ["release", "релиз"],
+  publish: ["publish", "release", "публик", "опублик", "релиз"],
+  deploy: ["deploy", "деплой", "задеплой", "выкат", "раскат"],
+  rm: ["remove", "delete", "rm ", "удал", "снес", "стер", "почист"],
+  rmdir: ["remove", "delete", "удал"],
+  mv: ["move", "rename", "перемест", "переимен"],
+  cp: ["copy", "скопир", "копир"],
+  install: ["install", "установ", "постав"],
+  uninstall: ["uninstall", "remove", "удал", "снес"],
+  npm: ["npm", "package", "пакет", "зависимост"],
+  pnpm: ["pnpm", "package", "пакет", "зависимост"],
+  yarn: ["yarn", "package", "пакет", "зависимост"],
+  pip: ["pip", "package", "пакет", "зависимост"],
+  test: ["test", "тест"],
+  build: ["build", "сборк", "собер", "собрать", "билд"],
+  docker: ["docker", "container", "image", "докер", "контейнер", "образ"],
+  kubectl: ["kubectl", "kubernetes", "k8s", "cluster", "кластер", "кубер"],
+  terraform: ["terraform", "infra", "инфра", "терраформ"],
+  psql: ["psql", "database", "postgres", " db", "базу", "базе", "базы", "бд"],
+  mysql: ["mysql", "database", " db", "базу", "базе", "базы", "бд"],
+  migrate: ["migrat", "миграц", "мигрир"],
+  drop: ["drop", "дроп", "удал"],
+  curl: ["curl", "download", "fetch", "request", "скача", "загруз", "запрос"],
+  wget: ["wget", "download", "скача", "загруз"],
+  ssh: ["ssh", "server", "сервер"],
+  scp: ["scp", "upload", "copy", "сервер", "залей", "закин"],
+  rsync: ["rsync", "sync", "синхрон", "залей"],
+  gh: ["github", "pull request", " pr", "пулл", "пул-реквест", "пр "],
+  chmod: ["chmod", "permission", "права", "доступ"],
+  chown: ["chown", "owner", "владел"],
+  kill: ["kill", "stop", "убей", "останов", "заверш"],
+  pkill: ["kill", "stop", "убей", "останов"],
+  systemctl: ["systemctl", "service", "restart", "сервис", "служб", "перезапус"],
+  restart: ["restart", "перезапус", "рестарт"],
+  crontab: ["cron", "schedule", "крон", "расписан"],
+  sed: ["edit", "replace", "замен", "правк"],
+  touch: ["create", "file", "созда", "файл"],
+  mkdir: ["create", "folder", "directory", "созда", "папк"],
+};
+
+/** The words to look for: the request's own keywords plus how people say them in English and Russian. */
+export function actionTerms(request: RequestSummary): string[] {
+  const terms = new Set<string>();
+  for (const keyword of actionKeywords(request)) {
+    terms.add(keyword);
+    for (const alias of ACTION_ALIASES[keyword] ?? []) terms.add(alias);
+  }
+  return [...terms];
+}
 
 const STOP_WORDS = new Set(["the", "and", "for", "with", "run", "sudo", "npx", "env", "bash", "true", "null", "http", "https", "www", "com"]);
 
@@ -438,7 +507,7 @@ export function selectUserContext(messagesNewestFirst: readonly string[], reques
   if (messages.length === 0) return { latest: null, first: null, earlier: [] };
   const latest = clip(messages[0]!, CONTEXT_LIMITS.latest);
   const first = messages.length > 1 ? clip(messages[messages.length - 1]!, CONTEXT_LIMITS.first) : null;
-  const keywords = actionKeywords(request);
+  const keywords = actionTerms(request);
   const middle = messages.slice(1, messages.length > 1 ? -1 : undefined).slice(0, CONTEXT_LIMITS.scannedMessages);
   const candidates: { messagesAgo: number; text: string; score: number }[] = [];
   middle.forEach((message, index) => {

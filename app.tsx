@@ -11,7 +11,7 @@ import {
   type ExperimentalThreadContextSegmentProps,
 } from "@get-bb/plugin-sdk/app";
 import type { ReviewRecord, ThreadReviewState, rpcContract } from "./server";
-import { AdvancedSection, ProvidersSection, ReviewerSection, RulesSection } from "./settings";
+import { AdvancedSection, ParallelSection, ProvidersSection, ReviewerSection, RulesSection } from "./settings";
 import { Icon } from "@/components/ui/icon";
 import { cn } from "@/lib/utils";
 
@@ -192,6 +192,12 @@ export default definePluginApp((app) => {
     title: "Who reviews",
     description: "Who judges the requests your rules do not decide, and an optional instant pre-screen.",
     component: ReviewerSection,
+  });
+  app.slots.settingsSection({
+    id: "parallel",
+    title: "Parallel reviews",
+    description: "How many model reviews run at once when several threads and agents ask together.",
+    component: ParallelSection,
   });
   app.slots.settingsSection({
     id: "rules",

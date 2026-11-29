@@ -31,6 +31,7 @@ bb approval-reviewer reviewer [<provider>/<model> [<reasoning>] | same-as-thread
 bb approval-reviewer providers [<provider> manual|auto on|off | <provider> default]
                                                        # where each provider is reviewed
 bb approval-reviewer pre-screen [off|<service> [<model>|default]] [--below 0.05]
+bb approval-reviewer parallel [--total 4] [--per-thread 2] [--idle 15]   # reviews at once; idle cleanup
 ```
 
 Without `--thread` the current thread (`BB_THREAD_ID`) is used.
@@ -60,8 +61,12 @@ Without `--thread` the current thread (`BB_THREAD_ID`) is used.
    A request the user already allowed verbatim in this thread is allowed
    again without the model ("by precedent"). The policy part of the prompt is
    the "Reviewer instructions" field in the Advanced section.
-   The reviewer runs in a warm hidden thread per reviewed thread, reused for
-   up to 20 requests. An optional decision-model pre-screen (OpenRouter's
+   Reviewer threads are hidden, owned by the reviewed thread (archived and
+   deleted with it), reused for up to 20 requests, and closed after the idle
+   time in "Parallel reviews" (default 15 min). At most 4 model reviews run
+   at once in all and 2 per thread (settings or `parallel`); the rest wait in
+   order, and a request still waiting at the timeout is left to the user.
+   Rules and the pre-screen never wait. An optional decision-model pre-screen (OpenRouter's
    decisions API, or Jev, Perplexity Decider, SubQ Snap or a custom
    Jev-compatible endpoint directly) may allow a request
    it rates clearly safe ("by decision-model"); it never denies.

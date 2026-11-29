@@ -8,7 +8,7 @@ import {
   useRpc,
   type ExperimentalProviderModelPickerValue,
 } from "@get-bb/plugin-sdk/app";
-import type { ConfigState, ProviderRow, ReviewerChoice, ReviewerConfig, RuleCheck, rpcContract } from "./server";
+import type { ConfigState, PoolStatus, ProviderRow, ReviewerChoice, ReviewerConfig, RuleCheck, rpcContract } from "./server";
 import { normalizeRule } from "./core";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -18,6 +18,7 @@ import { cn } from "@/lib/utils";
 const REVIEWER_CHANGED = "approval-reviewer:reviewer";
 const PROVIDERS_CHANGED = "approval-reviewer:providers";
 const CONFIG_CHANGED = "approval-reviewer:config";
+const POOL_CHANGED = "approval-reviewer:pool";
 
 function errorText(cause: unknown): string {
   return cause instanceof Error ? cause.message : String(cause);
@@ -99,11 +100,16 @@ function useConfig() {
   useRealtime(CONFIG_CHANGED, load);
 
   const save = useCallback(
-    (patch: Partial<Omit<ReviewerConfig, "preScreen">> & { preScreen?: Partial<ReviewerConfig["preScreen"]> }) => {
+    (patch: Partial<Omit<ReviewerConfig, "preScreen" | "concurrency">> & { preScreen?: Partial<ReviewerConfig["preScreen"]>; concurrency?: Partial<ReviewerConfig["concurrency"]> }) => {
       setState((current) =>
         current && {
           ...current,
-          config: { ...current.config, ...patch, preScreen: { ...current.config.preScreen, ...(patch.preScreen ?? {}) } },
+          config: {
+            ...current.config,
+            ...patch,
+            preScreen: { ...current.config.preScreen, ...(patch.preScreen ?? {}) },
+            concurrency: { ...current.config.concurrency, ...(patch.concurrency ?? {}) },
+          },
         },
       );
       return rpc.call("config_set", patch).then(
@@ -437,12 +443,9 @@ function PreScreen() {
               </div>
             )}
           </Field>
-          <Field
-            label={`Allow instantly when the chance it needs you is below ${Math.round(pre.allowBelow * 100)}%`}
-            hint="Lower is stricter: fewer requests skip the reviewer."
-          >
-            <ThresholdSlider value={pre.allowBelow} onSave={(allowBelow) => save({ preScreen: { allowBelow } })} />
-          </Field>
+          <div className="sm:col-span-2">
+            <ThresholdControl value={pre.allowBelow} onSave={(allowBelow) => save({ preScreen: { allowBelow } })} />
+          </div>
         </div>
       ) : null}
       {on && !state.keySet ? <div className="text-xs text-muted-foreground">Add a key to turn the pre-screen on; until then every request goes to the reviewer.</div> : null}
@@ -487,22 +490,87 @@ function ModelInput({ value, placeholder, suggestions, onSave }: { value: string
   );
 }
 
-function ThresholdSlider({ value, onSave }: { value: number; onSave: (value: number) => void }) {
-  const [draft, setDraft] = useState(value);
-  useEffect(() => setDraft(value), [value]);
+const THRESHOLD_PRESETS = [
+  { value: 0.05, label: "Strict" },
+  { value: 0.1, label: "Balanced" },
+  { value: 0.2, label: "Fast" },
+];
+const THRESHOLD_MAX = 0.3;
+
+/** A styled range: filled track up to the value, round thumb, same look in WebKit and Firefox. */
+function RangeInput({ value, min, max, step, label, onChange, onCommit }: { value: number; min: number; max: number; step: number; label: string; onChange: (value: number) => void; onCommit: () => void }) {
+  const percent = ((value - min) / (max - min)) * 100;
   return (
     <input
       type="range"
-      min={0}
-      max={0.3}
-      step={0.01}
-      value={draft}
-      aria-label="Pre-screen threshold"
-      className="h-8 w-full accent-foreground"
-      onChange={(event) => setDraft(Number(event.target.value))}
-      onPointerUp={() => draft !== value && onSave(draft)}
-      onKeyUp={() => draft !== value && onSave(draft)}
+      min={min}
+      max={max}
+      step={step}
+      value={value}
+      aria-label={label}
+      onChange={(event) => onChange(Number(event.target.value))}
+      onPointerUp={onCommit}
+      onKeyUp={onCommit}
+      onBlur={onCommit}
+      style={{
+        background: `linear-gradient(to right, var(--foreground) 0%, var(--foreground) ${percent}%, color-mix(in oklab, var(--foreground) 15%, transparent) ${percent}%, color-mix(in oklab, var(--foreground) 15%, transparent) 100%)`,
+      }}
+      className={cn(
+        "h-1.5 w-full cursor-pointer appearance-none rounded-full outline-none focus-visible:ring-2 focus-visible:ring-ring/50",
+        "[&::-webkit-slider-runnable-track]:h-1.5 [&::-webkit-slider-runnable-track]:rounded-full [&::-webkit-slider-runnable-track]:bg-transparent",
+        "[&::-webkit-slider-thumb]:-mt-[5px] [&::-webkit-slider-thumb]:size-4 [&::-webkit-slider-thumb]:appearance-none [&::-webkit-slider-thumb]:rounded-full [&::-webkit-slider-thumb]:border-2 [&::-webkit-slider-thumb]:border-background [&::-webkit-slider-thumb]:bg-foreground [&::-webkit-slider-thumb]:shadow",
+        "[&::-moz-range-track]:h-1.5 [&::-moz-range-track]:rounded-full [&::-moz-range-track]:bg-transparent",
+        "[&::-moz-range-thumb]:size-3.5 [&::-moz-range-thumb]:rounded-full [&::-moz-range-thumb]:border-2 [&::-moz-range-thumb]:border-background [&::-moz-range-thumb]:bg-foreground",
+      )}
     />
+  );
+}
+
+function ThresholdControl({ value, onSave }: { value: number; onSave: (value: number) => void }) {
+  const [draft, setDraft] = useState(value);
+  useEffect(() => setDraft(value), [value]);
+  const commit = (next = draft) => {
+    const rounded = Math.round(next * 100) / 100;
+    if (rounded !== value) onSave(rounded);
+  };
+  return (
+    <div className="flex flex-col gap-2.5">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="text-xs text-muted-foreground">
+          Allow instantly when the chance it needs you is below{" "}
+          <span className="font-medium tabular-nums text-foreground">{Math.round(draft * 100)}%</span>
+        </span>
+        <div role="radiogroup" aria-label="Threshold presets" className="inline-flex rounded-md border border-border p-0.5">
+          {THRESHOLD_PRESETS.map((preset) => {
+            const selected = Math.abs(draft - preset.value) < 0.001;
+            return (
+              <button
+                key={preset.value}
+                type="button"
+                role="radio"
+                aria-checked={selected}
+                onClick={() => {
+                  setDraft(preset.value);
+                  commit(preset.value);
+                }}
+                className={cn(
+                  "rounded px-2 py-0.5 text-xs whitespace-nowrap",
+                  selected ? "bg-foreground/10 text-foreground" : "text-muted-foreground hover:text-foreground",
+                )}
+              >
+                {preset.label} <span className="tabular-nums opacity-70">{Math.round(preset.value * 100)}%</span>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+      <RangeInput value={draft} min={0} max={THRESHOLD_MAX} step={0.01} label="Pre-screen threshold" onChange={setDraft} onCommit={() => commit()} />
+      <div className="flex justify-between text-[10px] tabular-nums text-muted-foreground/70">
+        <span>0% · never skip the reviewer</span>
+        <span>{Math.round(THRESHOLD_MAX * 100)}%</span>
+      </div>
+      <span className="text-xs text-muted-foreground/80">Lower is stricter: fewer requests skip the reviewer. Anything unsure still goes to the reviewer; the pre-screen never denies.</span>
+    </div>
   );
 }
 
@@ -641,6 +709,104 @@ function RuleTester() {
           {result?.rule ? <span className="font-mono text-foreground">{result.rule}</span> : null}
         </div>
       ) : null}
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Parallel reviews
+
+function Stepper({ value, min, max, label, onChange }: { value: number; min: number; max: number; label: string; onChange: (value: number) => void }) {
+  const button = "flex size-7 items-center justify-center rounded text-muted-foreground hover:bg-foreground/10 hover:text-foreground disabled:opacity-30 disabled:hover:bg-transparent";
+  return (
+    <div role="group" aria-label={label} className="inline-flex shrink-0 items-center rounded-md border border-border p-0.5">
+      <button type="button" aria-label={`Fewer: ${label}`} className={button} disabled={value <= min} onClick={() => onChange(value - 1)}>
+        −
+      </button>
+      <span className="w-7 text-center text-sm tabular-nums text-foreground" aria-live="polite">
+        {value}
+      </span>
+      <button type="button" aria-label={`More: ${label}`} className={button} disabled={value >= max} onClick={() => onChange(value + 1)}>
+        +
+      </button>
+    </div>
+  );
+}
+
+function SettingRow({ title, hint, children }: { title: string; hint: string; children: ReactNode }) {
+  return (
+    <div className="flex items-center gap-4 px-3 py-2.5">
+      <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+        <span className="text-sm text-foreground">{title}</span>
+        <span className="text-xs text-muted-foreground">{hint}</span>
+      </div>
+      {children}
+    </div>
+  );
+}
+
+const IDLE_OPTIONS = [
+  { value: "0", label: "Right after it answers" },
+  { value: "5", label: "After 5 min" },
+  { value: "15", label: "After 15 min" },
+  { value: "30", label: "After 30 min" },
+  { value: "60", label: "After 1 hour" },
+  { value: "240", label: "After 4 hours" },
+];
+
+function usePoolStatus() {
+  const rpc = useRpc<typeof rpcContract>();
+  const [status, setStatus] = useState<PoolStatus | null>(null);
+  const load = useCallback(() => {
+    rpc.call("pool_status", null).then(setStatus, () => setStatus(null));
+  }, [rpc]);
+  useEffect(load, [load]);
+  useRealtime(POOL_CHANGED, load);
+  return status;
+}
+
+export function ParallelSection() {
+  const { state, error, save } = useConfig();
+  const status = usePoolStatus();
+  if (state === null) return <div className="text-sm text-muted-foreground">{error ?? "Loading…"}</div>;
+  const limits = state.config.concurrency;
+  const idleValue = IDLE_OPTIONS.some((option) => option.value === String(limits.idleMinutes)) ? String(limits.idleMinutes) : "15";
+  return (
+    <div className="flex flex-col gap-2">
+      <div className="divide-y divide-border rounded-lg border border-border">
+        <SettingRow title="Reviews at once" hint="Across all threads and agents. Each running review is a turn on the reviewer provider's quota; the rest wait in order.">
+          <Stepper label="Reviews at once" value={limits.total} min={1} max={12} onChange={(total) => void save({ concurrency: { total, perThread: Math.min(limits.perThread, total) } })} />
+        </SettingRow>
+        <SettingRow title="Per thread" hint="Requests from one thread checked side by side, each in its own reviewer. 1 checks them strictly in order.">
+          <Stepper label="Reviews at once per thread" value={limits.perThread} min={1} max={Math.min(4, limits.total)} onChange={(perThread) => void save({ concurrency: { perThread } })} />
+        </SettingRow>
+        <SettingRow title="Close an idle reviewer" hint="A warm reviewer skips the session start on the next request. Idle ones use no tokens but keep a session loaded.">
+          <Select
+            label="Close an idle reviewer"
+            value={idleValue}
+            options={IDLE_OPTIONS}
+            onChange={(next) => void save({ concurrency: { idleMinutes: Number(next) } })}
+          />
+        </SettingRow>
+      </div>
+      {status ? (
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 px-1 text-xs text-muted-foreground">
+          <span className="flex items-center gap-1.5">
+            <span className={cn("size-1.5 rounded-full", status.running > 0 ? "animate-pulse bg-emerald-500" : "bg-muted-foreground/50")} aria-hidden="true" />
+            Now: <span className="tabular-nums text-foreground">{status.running}</span> reviewing
+          </span>
+          <span>
+            <span className="tabular-nums text-foreground">{status.waiting}</span> waiting
+          </span>
+          <span>
+            <span className="tabular-nums text-foreground">{status.warm}</span> reviewer {status.warm === 1 ? "thread" : "threads"} warm
+          </span>
+        </div>
+      ) : null}
+      <p className="px-1 text-xs text-muted-foreground">
+        Waiting counts toward the timeout in Advanced; a request still waiting then is left to you. Rules and the pre-screen never wait.
+      </p>
+      <ErrorLine error={error} />
     </div>
   );
 }

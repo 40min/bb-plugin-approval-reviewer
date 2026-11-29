@@ -104,6 +104,7 @@ settings fields; everything is kept in plugin storage, the pre-screen key in a
 | Where it reviews | Per provider: a switch for Ask and Accept edits, and for providers with their own Auto a switch "Over its Auto" | On for providers without their own Auto; off over every Auto |
 | Who reviews | A separate model (BB's provider and model picker), the thread's own model, or rules only; plus the instant pre-screen (service, model, key, threshold) | Claude Code · Haiku 5.5 · Low; pre-screen off |
 | Rules | Three text fields, one rule per line (`command(…)`, `tool(…)`, `mcp(…)`, `file(…)`): Always allow, Deny unless I ask, Always deny; a box to try a command against them | allow `git status`, `git diff`, `git log`, `ls`, `mcp(bb-bridge/*)`; only when asked `sudo`, `git push --force`, `git push -f`; deny `rm -rf /` |
+| Parallel reviews | Reviews at once in all and per thread, when an idle reviewer thread closes, and a live count of running, waiting and warm reviews | 4 in all, 2 per thread, close after 15 min idle |
 | Advanced | Reviewer instructions (with reset to default) and the timeout | The Claude Code / Codex Auto policy; 60 s |
 
 Upgrading from 0.1.1 or earlier: the old plain settings fields are not read any more;

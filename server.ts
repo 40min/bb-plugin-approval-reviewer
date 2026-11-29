@@ -120,6 +120,15 @@ const configSchema = z.object({
       allowBelow: z.number().min(0).max(0.5).default(0.05),
     })
     .default({ service: "off", model: "", url: "", allowBelow: 0.05 }),
+  /** How many model reviews run at once, and how long an idle reviewer thread stays warm. */
+  concurrency: z
+    .object({
+      total: z.number().int().min(1).max(12).default(4),
+      perThread: z.number().int().min(1).max(4).default(2),
+      /** 0 closes a reviewer thread right after it answers. */
+      idleMinutes: z.number().int().min(0).max(240).default(15),
+    })
+    .default({ total: 4, perThread: 2, idleMinutes: 15 }),
 });
 export type ReviewerConfig = z.infer<typeof configSchema>;
 const configPatchSchema = z.object({
@@ -136,8 +145,27 @@ const configPatchSchema = z.object({
       allowBelow: z.number().min(0).max(0.5).optional(),
     })
     .optional(),
+  concurrency: z
+    .object({
+      total: z.number().int().min(1).max(12).optional(),
+      perThread: z.number().int().min(1).max(4).optional(),
+      idleMinutes: z.number().int().min(0).max(240).optional(),
+    })
+    .optional(),
 });
 const CONFIG_KEY = "config";
+
+const poolStatusSchema = z.object({
+  /** Model reviews running now. */
+  running: z.number(),
+  /** Requests waiting for a free slot. */
+  waiting: z.number(),
+  /** Hidden reviewer threads kept warm (busy or idle). */
+  warm: z.number(),
+  /** Threads whose requests are running or waiting. */
+  threads: z.number(),
+});
+export type PoolStatus = z.infer<typeof poolStatusSchema>;
 
 const configStateSchema = z.object({
   config: configSchema,
@@ -210,6 +238,10 @@ export const rpcContract = defineRpcContract({
     input: z.object({ command: z.string().min(1).max(2000) }),
     output: ruleCheckSchema,
   },
+  pool_status: {
+    input: z.null(),
+    output: poolStatusSchema,
+  },
 });
 
 const storedSchema = z
@@ -227,7 +259,7 @@ type Stored = z.infer<typeof storedSchema>;
 
 /** One stage of a decision, for the trace log. */
 interface TraceStep {
-  stage: "hard-deny" | "guarded" | "allow-rule" | "precedent" | "pre-screen" | "reviewer";
+  stage: "hard-deny" | "guarded" | "allow-rule" | "precedent" | "pre-screen" | "queue" | "reviewer";
   result: string;
   ms?: number;
   detail?: Record<string, unknown>;
@@ -299,12 +331,20 @@ export default async function plugin(bb: BbPluginApi) {
 
   async function updateConfig(patch: z.infer<typeof configPatchSchema>): Promise<ConfigState> {
     const current = await readConfig();
-    const next = configSchema.parse({ ...current, ...patch, preScreen: { ...current.preScreen, ...(patch.preScreen ?? {}) } });
+    const next = configSchema.parse({
+      ...current,
+      ...patch,
+      preScreen: { ...current.preScreen, ...(patch.preScreen ?? {}) },
+      concurrency: { ...current.concurrency, ...(patch.concurrency ?? {}) },
+    });
     for (const key of ["allowRules", "guardedRules", "denyRules"] as const) {
       const { errors } = parseRules(next[key]);
       if (errors.length) throw new Error(`Not a rule: ${errors[0]}. Use command(…), tool(…), mcp(…) or file(…).`);
     }
     await bb.storage.kv.set(CONFIG_KEY, next);
+    limits = next.concurrency;
+    pump();
+    void trimAll();
     bb.realtime.publish(CONFIG_CHANGED, null);
     return configState();
   }
@@ -529,6 +569,7 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   async function writeStored(threadId: string, set: Record<string, unknown>, remove: string[] = []) {
+    if ("reviewing" in set) await trackReviewing(threadId, set.reviewing != null);
     await bb.sdk.threads.updatePluginMetadata({
       threadId,
       pluginId: PLUGIN_ID,
@@ -695,19 +736,6 @@ export default async function plugin(bb: BbPluginApi) {
     return threadState(threadId);
   }
 
-  const reviewLocks = new Map<string, Promise<unknown>>();
-
-  /** Runs reviews of one thread one after another, so they share its warm reviewer in order. */
-  function withReviewLock<T>(threadId: string, run: () => Promise<T>): Promise<T> {
-    const previous = reviewLocks.get(threadId) ?? Promise.resolve();
-    const next = previous.catch(() => {}).then(run);
-    reviewLocks.set(threadId, next);
-    void next.finally(() => {
-      if (reviewLocks.get(threadId) === next) reviewLocks.delete(threadId);
-    }).catch(() => {});
-    return next;
-  }
-
   async function disposeReviewer(threadId: string) {
     await bb.sdk.threads.stop({ threadId }).catch(() => {});
     await bb.sdk.threads.delete({ threadId, childThreadsConfirmed: true }).catch((error: unknown) => {
@@ -750,14 +778,177 @@ export default async function plugin(bb: BbPluginApi) {
     }
   }
 
-  /**
-   * Asks the reviewer model through a hidden thread that BB owns: same machine
-   * and checkout as the reviewed thread, the chosen provider and model, BB's
-   * own sign-in. The thread stays warm for the next question from the same
-   * reviewed thread, so later reviews skip the session start and reuse the
-   * provider's prompt cache. It is replaced after WARM_TURNS questions or when
-   * the model changes, and goes away with the reviewed thread.
-   */
+  // -------------------------------------------------------------------------
+  // Reviewer pool. Model reviews run in hidden threads BB owns, on the
+  // reviewed thread's machine and checkout. Each reviewed thread keeps up to
+  // `perThread` warm reviewer threads (so its requests run in parallel and
+  // later ones skip the session start); at most `total` reviews run at once
+  // across all threads, the rest wait in order. Time waiting counts toward the
+  // timeout, after which the request is left to the user. A reviewer thread
+  // is replaced after WARM_TURNS questions or a model change, closed after
+  // `idleMinutes` without use, and goes away with the reviewed thread.
+
+  interface PooledReviewer {
+    threadId: string;
+    ownerId: string;
+    target: string;
+    turns: number;
+    lastUsedAt: number;
+    busy: boolean;
+  }
+  const REVIEWERS_KEY = "reviewers";
+  const REVIEWING_KEY = "reviewingThreads";
+  const POOL_CHANGED = "approval-reviewer:pool";
+  const pooledSchema = z.array(z.object({ threadId: z.string(), ownerId: z.string(), target: z.string(), turns: z.number(), lastUsedAt: z.number() }));
+  const pool: PooledReviewer[] = [];
+  let limits: ReviewerConfig["concurrency"] = configSchema.parse({}).concurrency;
+  let running = 0;
+  const runningByOwner = new Map<string, number>();
+  interface Waiter {
+    ownerId: string;
+    grant: () => void;
+  }
+  const waiters: Waiter[] = [];
+  const reviewingThreads = new Set<string>();
+
+  function publishPool() {
+    bb.realtime.publish(POOL_CHANGED, null);
+  }
+
+  function poolStatus(): PoolStatus {
+    const owners = new Set([...runningByOwner.keys(), ...waiters.map((waiter) => waiter.ownerId)]);
+    return { running, waiting: waiters.length, warm: pool.length, threads: owners.size };
+  }
+
+  async function savePool() {
+    await bb.storage.kv.set(
+      REVIEWERS_KEY,
+      pool.map(({ busy: _busy, ...rest }) => rest),
+    );
+    publishPool();
+  }
+
+  async function trackReviewing(threadId: string, on: boolean) {
+    const had = reviewingThreads.has(threadId);
+    if (on === had) return;
+    if (on) reviewingThreads.add(threadId);
+    else reviewingThreads.delete(threadId);
+    await bb.storage.kv.set(REVIEWING_KEY, [...reviewingThreads]).catch(() => {});
+  }
+
+  function canStart(ownerId: string): boolean {
+    return running < limits.total && (runningByOwner.get(ownerId) ?? 0) < limits.perThread;
+  }
+
+  function take(ownerId: string) {
+    running += 1;
+    runningByOwner.set(ownerId, (runningByOwner.get(ownerId) ?? 0) + 1);
+  }
+
+  /** Starts every waiting request that fits now, oldest first; a thread at its own limit does not hold up others. */
+  function pump() {
+    for (let index = 0; index < waiters.length; ) {
+      const waiter = waiters[index]!;
+      if (canStart(waiter.ownerId)) {
+        waiters.splice(index, 1);
+        waiter.grant();
+      } else {
+        index += 1;
+      }
+    }
+    publishPool();
+  }
+
+  class QueueTimeout extends Error {}
+
+  /** Waits for a slot until `deadline`; returns its release. */
+  function acquireSlot(ownerId: string, deadline: number): Promise<() => void> {
+    let released = false;
+    const release = () => {
+      if (released) return;
+      released = true;
+      running -= 1;
+      const left = (runningByOwner.get(ownerId) ?? 1) - 1;
+      if (left <= 0) runningByOwner.delete(ownerId);
+      else runningByOwner.set(ownerId, left);
+      pump();
+    };
+    return new Promise((resolve, reject) => {
+      const waiter: Waiter = {
+        ownerId,
+        grant: () => {
+          clearTimeout(timer);
+          take(ownerId);
+          resolve(release);
+        },
+      };
+      const timer = setTimeout(() => {
+        const index = waiters.indexOf(waiter);
+        if (index < 0) return;
+        waiters.splice(index, 1);
+        publishPool();
+        reject(new QueueTimeout("no free reviewer in time"));
+      }, Math.max(0, deadline - Date.now()));
+      waiters.push(waiter);
+      pump();
+    });
+  }
+
+  async function dropReviewer(entry: PooledReviewer) {
+    const index = pool.indexOf(entry);
+    if (index >= 0) pool.splice(index, 1);
+    await savePool();
+    await disposeReviewer(entry.threadId);
+  }
+
+  /** Closes idle reviewers that are spent, on an old model, over the per-thread limit, or idle too long. */
+  async function trim(ownerId: string | null, currentTarget: string | null = null) {
+    const now = Date.now();
+    const idleMs = limits.idleMinutes * 60_000;
+    const owners = ownerId ? [ownerId] : [...new Set(pool.map((entry) => entry.ownerId))];
+    for (const owner of owners) {
+      const idle = pool
+        .filter((entry) => entry.ownerId === owner && !entry.busy)
+        .sort((left, right) => right.lastUsedAt - left.lastUsedAt);
+      let kept = pool.filter((entry) => entry.ownerId === owner && entry.busy).length;
+      for (const entry of idle) {
+        const stale =
+          entry.turns >= WARM_TURNS ||
+          (currentTarget !== null && entry.target !== currentTarget) ||
+          now - entry.lastUsedAt >= idleMs ||
+          kept >= limits.perThread;
+        if (stale) await dropReviewer(entry);
+        else kept += 1;
+      }
+    }
+  }
+
+  async function trimAll() {
+    await trim(null).catch((error: unknown) => bb.log.warn(`could not close idle reviewers: ${errorText(error)}`));
+  }
+
+  /** Threads reviewed by 0.1.4 and earlier keep one warm reviewer in their metadata; move it into the pool. */
+  async function adoptLegacyReviewer(ownerId: string) {
+    const legacy = (await readStored(ownerId)).warmReviewer;
+    if (!legacy) return;
+    await writeStored(ownerId, {}, ["warmReviewer"]);
+    if (pool.some((entry) => entry.threadId === legacy.threadId)) return;
+    pool.push({ threadId: legacy.threadId, ownerId, target: legacy.target, turns: legacy.turns, lastUsedAt: Date.now(), busy: false });
+    await savePool();
+  }
+
+  async function askReviewer(entry: PooledReviewer, prompt: string, deadline: number, providerId: string, model: string | null, startedAt: number, trace: Trace) {
+    const afterSeq = await lastSeq(entry.threadId);
+    await bb.sdk.threads.send({
+      threadId: entry.threadId,
+      mode: "queue-if-active",
+      input: [{ type: "text", text: `${FOLLOW_UP_PREFIX}${prompt}${NO_TOOLS}`, mentions: [] }],
+    });
+    const answer = await waitForAnswer(entry.threadId, afterSeq, deadline, providerId);
+    await logTimings(entry.threadId, providerId, model, "warm", startedAt, answer.turnStartedAt, Date.now(), afterSeq, trace);
+    return answer.text;
+  }
+
   async function runBbReviewer(
     reviewed: ReviewedThread,
     providerId: string,
@@ -769,31 +960,37 @@ export default async function plugin(bb: BbPluginApi) {
   ): Promise<string> {
     if (!reviewed.environmentId) throw new Error("the reviewed thread has no environment to run the reviewer in");
     const environmentId = reviewed.environmentId;
-    return withReviewLock(reviewed.id, async () => {
+    const requestedAt = Date.now();
+    const deadline = requestedAt + timeoutSeconds * 1000;
+    await adoptLegacyReviewer(reviewed.id).catch(() => {});
+    let release: () => void;
+    try {
+      release = await acquireSlot(reviewed.id, deadline);
+    } catch (error) {
+      if (!(error instanceof QueueTimeout)) throw error;
+      trace.steps.push({ stage: "queue", result: "timeout", ms: Date.now() - requestedAt });
+      throw new Error(`Every reviewer was busy for ${timeoutSeconds} s (too many reviews at once), so it is left to you.`);
+    }
+    const queuedMs = Date.now() - requestedAt;
+    if (queuedMs >= 100) trace.steps.push({ stage: "queue", result: "waited", ms: queuedMs, detail: { running, waiting: waiters.length } });
+    const target = `${providerId}|${model ?? ""}|${reasoningLevel ?? ""}`;
+    try {
       const startedAt = Date.now();
-      const deadline = startedAt + timeoutSeconds * 1000;
-      const target = `${providerId}|${model ?? ""}|${reasoningLevel ?? ""}`;
-      let warm = (await readStored(reviewed.id)).warmReviewer ?? null;
-      if (warm && (warm.target !== target || warm.turns >= WARM_TURNS)) {
-        await disposeReviewer(warm.threadId);
-        warm = null;
-      }
+      const warm = pool.find((entry) => entry.ownerId === reviewed.id && !entry.busy && entry.target === target && entry.turns < WARM_TURNS);
       if (warm) {
+        warm.busy = true;
         try {
-          const afterSeq = await lastSeq(warm.threadId);
-          await bb.sdk.threads.send({
-            threadId: warm.threadId,
-            mode: "queue-if-active",
-            input: [{ type: "text", text: `${FOLLOW_UP_PREFIX}${prompt}${NO_TOOLS}`, mentions: [] }],
-          });
-          const answer = await waitForAnswer(warm.threadId, afterSeq, deadline, providerId);
-          await writeStored(reviewed.id, { warmReviewer: { ...warm, turns: warm.turns + 1 } });
-          await logTimings(warm.threadId, providerId, model, "warm", startedAt, answer.turnStartedAt, Date.now(), afterSeq, trace);
-          return answer.text;
+          const text = await askReviewer(warm, prompt, deadline, providerId, model, startedAt, trace);
+          warm.turns += 1;
+          warm.lastUsedAt = Date.now();
+          await savePool();
+          return text;
         } catch (error) {
           bb.log.warn(`warm reviewer failed, starting a new one: ${errorText(error)}`);
-          await disposeReviewer(warm.threadId);
-          await writeStored(reviewed.id, { warmReviewer: null });
+          await dropReviewer(warm);
+          if (Date.now() >= deadline) throw error;
+        } finally {
+          warm.busy = false;
         }
       }
       const reviewer = await bb.sdk.threads.spawn({
@@ -811,17 +1008,47 @@ export default async function plugin(bb: BbPluginApi) {
         environment: { type: "reuse", environmentId },
         prompt: `${prompt}${NO_TOOLS}`,
       });
+      const entry: PooledReviewer = { threadId: reviewer.id, ownerId: reviewed.id, target, turns: 0, lastUsedAt: Date.now(), busy: true };
+      pool.push(entry);
+      await savePool();
       try {
         const answer = await waitForAnswer(reviewer.id, 0, Date.now() + Math.max(1000, deadline - Date.now()), providerId);
-        await writeStored(reviewed.id, { warmReviewer: { threadId: reviewer.id, target, turns: 1 } });
+        entry.turns = 1;
+        entry.lastUsedAt = Date.now();
+        await savePool();
         await logTimings(reviewer.id, providerId, model, "cold", startedAt, answer.turnStartedAt, Date.now(), 0, trace);
         return answer.text;
       } catch (error) {
-        await disposeReviewer(reviewer.id);
+        await dropReviewer(entry);
         throw error;
+      } finally {
+        entry.busy = false;
       }
-    });
+    } finally {
+      release();
+      await trim(reviewed.id, target).catch(() => {});
+    }
   }
+
+  // On load: earlier reviewer threads are idle now; a "Reviewing…" left by a
+  // review the reload cut short is cleared (its approval card stays with you).
+  void (async () => {
+    limits = (await readConfig()).concurrency;
+    const stored = pooledSchema.safeParse(await bb.storage.kv.get(REVIEWERS_KEY));
+    if (stored.success) pool.push(...stored.data.map((entry) => ({ ...entry, busy: false })));
+    const stale = z.array(z.string()).safeParse(await bb.storage.kv.get(REVIEWING_KEY));
+    await bb.storage.kv.set(REVIEWING_KEY, []).catch(() => {});
+    for (const threadId of stale.success ? stale.data : []) {
+      await bb.sdk.threads
+        .updatePluginMetadata({ threadId, pluginId: PLUGIN_ID, set: { reviewing: null } })
+        .then(() => bb.realtime.publish(CHANGED, { threadId }))
+        .catch(() => {});
+    }
+    await trimAll();
+  })().catch((error: unknown) => bb.log.warn(`reviewer pool start-up failed: ${errorText(error)}`));
+
+  const sweep = setInterval(() => void trimAll(), 60_000);
+  bb.onDispose(() => clearInterval(sweep));
 
   /**
    * Asks the configured decision model whether the request needs a person.
@@ -1019,11 +1246,13 @@ export default async function plugin(bb: BbPluginApi) {
     const counts = { ...(stored.counts ?? { allow: 0, deny: 0, ask: 0 }) };
     counts[entry.decision] += 1;
     const reviewedIds = stored.reviewedIds ?? [];
+    // Another request of this thread may still be under review; keep its "Reviewing…" then.
+    const othersRunning = [...inFlight].filter((key) => key.startsWith(`${threadId}:`) && key !== `${threadId}:${entry.interactionId}`).length > 0;
     await writeStored(threadId, {
       counts,
       recent: [entry, ...(stored.recent ?? [])].slice(0, RECENT_LIMIT),
       reviewedIds: entry.decision === "ask" ? reviewedIds : [entry.interactionId, ...reviewedIds].slice(0, REVIEWED_IDS_LIMIT),
-      reviewing: null,
+      ...(othersRunning ? {} : { reviewing: null }),
     });
   }
 
@@ -1165,6 +1394,7 @@ export default async function plugin(bb: BbPluginApi) {
       return configState();
     },
     rule_check: async ({ command }) => checkRules(await readConfig(), command.trim()),
+    pool_status: () => poolStatus(),
   });
 
   const usage = [
@@ -1176,6 +1406,8 @@ export default async function plugin(bb: BbPluginApi) {
     "                                                         Show or set who reviews, e.g. claude-code/claude-haiku-5-5 low",
     "  bb approval-reviewer providers [<provider> manual|auto on|off | <provider> default]",
     "                                                         Where each provider is reviewed: in Ask and Accept edits (manual), and over its own Auto",
+    "  bb approval-reviewer parallel [--total 4] [--per-thread 2] [--idle 15]",
+    "                                                         Show or set how many model reviews run at once, and when idle reviewer threads close (minutes; 0 = right away)",
     "  bb approval-reviewer pre-screen [off|<service> [<model>|default]] [--below 0.05]",
     "                                                         Show or set the decision-model pre-screen (openrouter, typesafe-jev, perplexity-decider, subq-snap, custom)",
     "  bb approval-reviewer trace [--thread <id>|--all] [--limit 20] [--json]   Recent decisions with every stage and its timing",
@@ -1213,6 +1445,7 @@ export default async function plugin(bb: BbPluginApi) {
         usage: "bb approval-reviewer set-decision-key <env-file> [VAR]",
       },
       { name: "providers", summary: "Where each provider is reviewed: Ask and Accept edits, and over its own Auto", usage: "bb approval-reviewer providers [<provider> manual|auto on|off | <provider> default]" },
+      { name: "parallel", summary: "Show or set parallel reviews and idle reviewer cleanup", usage: "bb approval-reviewer parallel [--total 4] [--per-thread 2] [--idle 15]" },
       { name: "pre-screen", summary: "Show or set the decision-model pre-screen", usage: "bb approval-reviewer pre-screen [off|<service> [<model>|default]] [--below 0.05]" },
       { name: "trace", summary: "Recent decisions with every stage and its timing", usage: "bb approval-reviewer trace [--thread <id>|--all] [--limit 20] [--json]" },
       { name: "stats", summary: "Counts, latency and pre-screen threshold evidence", usage: "bb approval-reviewer stats [--since 7d] [--json]" },
@@ -1339,6 +1572,25 @@ export default async function plugin(bb: BbPluginApi) {
               `  ${row.id.padEnd(20)} Ask/Accept edits: ${row.manual ? "on " : "off"}  Auto: ${row.hasAuto ? (row.auto ? "on" : "off") : "—"}${row.installed ? "" : "  (not installed)"}`,
           );
           return out(rows, lines.join("\n"));
+        }
+        case "parallel": {
+          const flag = (name: string) => {
+            const index = operands.indexOf(name);
+            return index >= 0 ? Number(operands[index + 1]) : undefined;
+          };
+          const patch = { total: flag("--total"), perThread: flag("--per-thread"), idleMinutes: flag("--idle") };
+          const given = Object.fromEntries(Object.entries(patch).filter(([, value]) => value !== undefined));
+          if (Object.values(given).some((value) => !Number.isFinite(value))) break;
+          const state = Object.keys(given).length ? await updateConfig({ concurrency: given }) : await configState();
+          const limits = state.config.concurrency;
+          const now = poolStatus();
+          return out(
+            { ...limits, ...now },
+            [
+              `At once: ${limits.total} in all, ${limits.perThread} per thread; idle reviewers close ${limits.idleMinutes === 0 ? "right after answering" : `after ${limits.idleMinutes} min`}`,
+              `Now: ${now.running} reviewing, ${now.waiting} waiting, ${now.warm} reviewer threads warm`,
+            ].join("\n"),
+          );
         }
         case "pre-screen": {
           const [service, model] = operands.filter((operand, index) => !operand.startsWith("--") && operands[index - 1] !== "--below");

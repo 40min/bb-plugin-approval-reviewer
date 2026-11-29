@@ -30,6 +30,7 @@ import {
   parseRules,
   parseVerdict,
   defaultProviderScope,
+  normalizeRule,
   type ProviderScope,
   reviewerActive,
   summarizeApproval,
@@ -272,6 +273,10 @@ export const rpcContract = defineRpcContract({
   thread_history: {
     input: z.object({ threadId: z.string().min(1), limit: z.number().int().min(1).max(500).optional() }),
     output: historySchema,
+  },
+  rule_add: {
+    input: z.object({ list: z.enum(["allowRules", "guardedRules", "denyRules"]), rule: z.string().min(1).max(500) }),
+    output: z.object({ added: z.boolean(), rule: z.string() }),
   },
 });
 
@@ -1524,6 +1529,14 @@ export default async function plugin(bb: BbPluginApi) {
     rule_check: async ({ command }) => checkRules(await readConfig(), command.trim()),
     pool_status: () => poolStatus(),
     thread_history: ({ threadId, limit }) => threadHistory(threadId, limit ?? 200),
+    rule_add: async ({ list, rule }) => {
+      const line = normalizeRule(rule);
+      const config = await readConfig();
+      const lines = config[list].split(/\r?\n/).map((entry) => entry.trim());
+      if (lines.includes(line)) return { added: false, rule: line };
+      await updateConfig({ [list]: [config[list].replace(/\s+$/, ""), line].filter(Boolean).join("\n") });
+      return { added: true, rule: line };
+    },
   });
 
   const usage = [

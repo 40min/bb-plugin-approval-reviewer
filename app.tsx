@@ -11,8 +11,8 @@ import {
   type ExperimentalThreadHeaderRowProps,
   type ExperimentalThreadContextSegmentProps,
 } from "@get-bb/plugin-sdk/app";
-import type { ThreadReviewState, rpcContract } from "./server";
-import { APPROVALS_TAB, ApprovalsTab, statusOf, useThreadHistory } from "./panel";
+import type { HistoryItem, ThreadReviewState, rpcContract } from "./server";
+import { APPROVALS_TAB, ApprovalsTab, ago, focusApproval, statusOf, useNow, useThreadHistory } from "./panel";
 import { AdvancedSection, ParallelSection, ProvidersSection, ReviewerSection, RulesSection } from "./settings";
 import { Icon } from "@/components/ui/icon";
 import { cn } from "@/lib/utils";
@@ -70,7 +70,12 @@ function Summary({ threadId, isExpanded, onToggle }: ExperimentalThreadContextSe
         aria-hidden="true"
       />
       <span className="truncate">{label}</span>
-      {state.counts.allow + state.counts.deny > 0 ? (
+      {state.waitingOnYou ? (
+        <span className="inline-flex shrink-0 items-center gap-1 text-amber-500">
+          <span className="size-1.5 rounded-full bg-amber-500" aria-hidden="true" />
+          needs you
+        </span>
+      ) : state.counts.allow + state.counts.deny > 0 ? (
         <span className="shrink-0 tabular-nums">
           {state.counts.allow}✓ {state.counts.deny}✕
         </span>
@@ -85,26 +90,51 @@ const MODES: { value: "default" | "on" | "off"; label: string }[] = [
   { value: "off", label: "Off" },
 ];
 
+const RECENT_IN_SEGMENT = 3;
+
+const TONE_DOT = {
+  good: "bg-emerald-500",
+  bad: "bg-red-500",
+  warn: "bg-amber-500",
+  info: "animate-pulse bg-sky-500",
+  muted: "bg-muted-foreground/50",
+} as const;
+
+const WHO_SHORT: Record<HistoryItem["decidedBy"], string> = {
+  rule: "rule",
+  precedent: "as before",
+  "decision-model": "pre-screen",
+  model: "reviewer",
+  you: "you",
+  none: "",
+};
+
 /**
- * The short version: is the reviewer on here and why, the thread switch, and
- * the latest request. Everything else is in the Approvals tab of the side panel.
+ * The short version: why the reviewer is on or off here, who reviews, the
+ * thread switch and the last few requests (one waiting for you first). A
+ * click on a request opens it in the Approvals tab of the side panel.
  */
 function Details({ threadId, isExpanded }: ExperimentalThreadContextSegmentProps) {
   const { state, setMode } = useReviewState(threadId);
   const { history } = useThreadHistory(threadId, isExpanded);
   const panel = experimental_useAppPanel();
+  const now = useNow();
   if (!isExpanded || state === null) return null;
-  const latest = history?.items[0] ?? null;
-  const latestStatus = latest ? statusOf(latest) : null;
-  const open = () => panel.openTab({ tab: APPROVALS_TAB, title: "Approvals" });
+  const items = history?.items ?? [];
+  const open = items.filter((item) => item.status === "waiting" || item.status === "reviewing");
+  const recent = [...open, ...items.filter((item) => !open.includes(item))].slice(0, RECENT_IN_SEGMENT);
+  const openTab = (interactionId?: string) => {
+    if (interactionId) focusApproval(threadId, interactionId);
+    panel.openTab({ tab: APPROVALS_TAB, title: "Approvals" });
+  };
   return (
-    <div className="flex flex-col gap-2 px-3 pb-2.5 pt-1 text-xs">
+    <div className="flex flex-col gap-1.5 px-3 pb-2 pt-1 text-xs">
       <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5">
         <span className="min-w-0 text-muted-foreground">
           {state.why} · <span className="text-foreground">{state.reviewer}</span>
         </span>
-        <div role="radiogroup" aria-label="Reviewer for this thread" className="inline-flex shrink-0 items-center gap-1">
-          <span className="mr-1 text-muted-foreground">This thread</span>
+        <div role="radiogroup" aria-label="Reviewer for this thread" className="inline-flex shrink-0 items-center gap-1.5">
+          <span className="text-muted-foreground">This thread</span>
           <span className="inline-flex rounded-md border border-border p-0.5">
             {MODES.map((mode) => {
               const selected = (state.override ?? "default") === mode.value;
@@ -124,21 +154,43 @@ function Details({ threadId, isExpanded }: ExperimentalThreadContextSegmentProps
           </span>
         </div>
       </div>
-      <div className="flex items-center gap-2">
-        {latest && latestStatus ? (
-          <button type="button" onClick={open} className="flex min-w-0 flex-1 items-center gap-2 rounded px-1 py-0.5 text-left hover:bg-state-hover" title={latest.reason ?? undefined}>
-            <span className={cn("size-2 shrink-0 rounded-full", latestStatus.tone === "good" ? "bg-emerald-500" : latestStatus.tone === "bad" ? "bg-red-500" : latestStatus.tone === "warn" ? "bg-amber-500" : latestStatus.tone === "info" ? "animate-pulse bg-sky-500" : "bg-muted-foreground/50")} aria-hidden="true" />
-            <span className="min-w-0 truncate font-mono text-foreground">{latest.headline}</span>
-            <span className="shrink-0 text-muted-foreground">{latestStatus.label}</span>
-          </button>
-        ) : (
-          <span className="flex-1 text-muted-foreground">No approval requests yet.</span>
-        )}
-        <button type="button" onClick={open} className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-muted-foreground hover:bg-state-hover hover:text-foreground">
-          History{history && history.items.length > 0 ? <span className="tabular-nums opacity-70">{history.items.length}</span> : null}
+      {recent.length > 0 ? (
+        <ul className="-mx-1 flex flex-col">
+          {recent.map((item) => {
+            const status = statusOf(item);
+            const who = item.status === "allowed" || item.status === "denied" ? `${status.label.toLowerCase()} · ${WHO_SHORT[item.decidedBy]}` : status.label;
+            return (
+              <li key={item.interactionId}>
+                <button
+                  type="button"
+                  onClick={() => openTab(item.interactionId)}
+                  title={item.reason ?? item.headline}
+                  className="flex w-full min-w-0 items-center gap-2 rounded px-1 py-1 text-left hover:bg-state-hover"
+                >
+                  <span className={cn("size-2 shrink-0 rounded-full", TONE_DOT[status.tone])} aria-hidden="true" />
+                  <span className="min-w-0 flex-1 truncate font-mono text-foreground">{item.headline}</span>
+                  <span className={cn("shrink-0", item.status === "waiting" ? "text-amber-500" : "text-muted-foreground")}>{who}</span>
+                  <span className="w-12 shrink-0 text-right tabular-nums text-muted-foreground/70" title={new Date(item.at).toLocaleString()}>
+                    {ago(item.at, now)}
+                  </span>
+                </button>
+              </li>
+            );
+          })}
+        </ul>
+      ) : history ? (
+        <span className="text-muted-foreground">No approval requests in this thread yet.</span>
+      ) : null}
+      {items.length > 0 ? (
+        <button
+          type="button"
+          onClick={() => openTab()}
+          className="inline-flex items-center gap-1 self-start rounded px-1 py-0.5 text-muted-foreground hover:bg-state-hover hover:text-foreground"
+        >
+          {items.length > recent.length ? `All ${items.length} in history` : "Open history"}
           <Icon name="ArrowRight01" fallback="ArrowRight01" className="size-3.5" aria-hidden="true" />
         </button>
-      </div>
+      ) : null}
     </div>
   );
 }

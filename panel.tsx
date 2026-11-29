@@ -1,7 +1,7 @@
 // Approvals tab in a thread's side panel: every approval request of the
 // thread, who settled it and why, with the reviewer's stages. The segment
 // above the composer keeps only a short summary and opens this tab.
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { experimental_copyToClipboard, useRealtime, useRpc, type ExperimentalThreadTabProps } from "@get-bb/plugin-sdk/app";
 import type { HistoryItem, ThreadHistory, ThreadReviewState, rpcContract } from "./server";
 import { Icon } from "@/components/ui/icon";
@@ -104,6 +104,63 @@ function dayLabel(at: number): string {
   return day.toLocaleDateString([], { day: "numeric", month: "long" });
 }
 
+/** "now", "4 min", "2 h", then the date; the exact time goes in a tooltip. */
+export function ago(at: number, now = Date.now()): string {
+  const minutes = Math.floor((now - at) / 60_000);
+  if (minutes < 1) return "now";
+  if (minutes < 60) return `${minutes} min`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours} h`;
+  return new Date(at).toLocaleDateString([], { day: "numeric", month: "short" });
+}
+
+/** Re-renders every 30 s so relative times stay current. */
+export function useNow(): number {
+  const [now, setNow] = useState(Date.now());
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 30_000);
+    return () => clearInterval(timer);
+  }, []);
+  return now;
+}
+
+// The composer segment asks the tab to show one request. The tab may not be
+// mounted yet, so the request is also kept until the tab reads it.
+const FOCUS_EVENT = "approval-reviewer:focus";
+let pendingFocus: { threadId: string; interactionId: string } | null = null;
+
+export function focusApproval(threadId: string, interactionId: string) {
+  pendingFocus = { threadId, interactionId };
+  window.dispatchEvent(new CustomEvent(FOCUS_EVENT, { detail: pendingFocus }));
+}
+
+function useFocusRequest(threadId: string): [string | null, () => void] {
+  const [focused, setFocused] = useState<string | null>(() => (pendingFocus?.threadId === threadId ? pendingFocus.interactionId : null));
+  useEffect(() => {
+    const onFocus = (event: Event) => {
+      const detail = (event as CustomEvent<{ threadId: string; interactionId: string }>).detail;
+      if (detail.threadId === threadId) setFocused(detail.interactionId);
+    };
+    window.addEventListener(FOCUS_EVENT, onFocus);
+    return () => window.removeEventListener(FOCUS_EVENT, onFocus);
+  }, [threadId]);
+  const clear = useCallback(() => {
+    if (pendingFocus?.threadId === threadId) pendingFocus = null;
+    setFocused(null);
+  }, [threadId]);
+  return [focused, clear];
+}
+
+/** A command prefix worth turning into a rule: `git push`, `bb provider`; null for wrappers and chained commands. */
+function suggestPrefix(command: string): string | null {
+  if (/[|;&`<>]|\$\(/.test(command)) return null;
+  const tokens = command.trim().split(/\s+/);
+  const wrappers = new Set(["sh", "bash", "zsh", "env", "sudo", "python", "python3", "node", "npx", "eval", "xargs", "time", "exec"]);
+  if (!tokens[0] || wrappers.has(tokens[0])) return null;
+  const take = tokens[1] && !tokens[1].startsWith("-") ? 2 : 1;
+  return tokens.slice(0, take).join(" ");
+}
+
 function Dot({ tone, pulse }: { tone: Tone; pulse?: boolean }) {
   return <span className={cn("inline-block size-2 shrink-0 rounded-full", TONE_DOT[tone], pulse && "animate-pulse")} aria-hidden="true" />;
 }
@@ -132,6 +189,14 @@ export function ApprovalsTab({ threadId }: ExperimentalThreadTabProps) {
   const { history, error } = useThreadHistory(threadId);
   const [state, setState] = useState<ThreadReviewState | null>(null);
   const [filter, setFilter] = useState<Filter>("all");
+  const [query, setQuery] = useState("");
+  const [focused, clearFocus] = useFocusRequest(threadId);
+  const now = useNow();
+  useEffect(() => {
+    if (focused === null) return;
+    setFilter("all");
+    setQuery("");
+  }, [focused]);
   const loadState = useCallback(() => {
     rpc.call("thread_state", { threadId }).then(setState, () => setState(null));
   }, [rpc, threadId]);
@@ -151,7 +216,12 @@ export function ApprovalsTab({ threadId }: ExperimentalThreadTabProps) {
       median: median(auto.map((item) => item.totalMs).filter((ms): ms is number => ms !== null)),
     };
   }, [items]);
-  const shown = items.filter(FILTERS.find((entry) => entry.value === filter)!.match);
+  const needle = query.trim().toLowerCase();
+  const shown = items.filter(
+    (item) =>
+      FILTERS.find((entry) => entry.value === filter)!.match(item) &&
+      (needle === "" || item.headline.toLowerCase().includes(needle) || (item.reason ?? "").toLowerCase().includes(needle)),
+  );
   const groups = useMemo(() => {
     const byDay: { day: string; items: HistoryItem[] }[] = [];
     for (const item of shown) {
@@ -190,6 +260,13 @@ export function ApprovalsTab({ threadId }: ExperimentalThreadTabProps) {
           <Stat label="By you" value={stats.byYou} />
           <Stat label="Auto, median" value={stats.median === null ? "—" : seconds(stats.median)!} />
         </div>
+        <input
+          value={query}
+          onChange={(event) => setQuery(event.target.value)}
+          placeholder="Search commands and reasons"
+          aria-label="Search approval requests"
+          className="h-8 w-full rounded-md border border-input bg-transparent px-2.5 text-xs text-foreground placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+        />
         <div role="radiogroup" aria-label="Show" className="flex flex-wrap gap-1">
           {FILTERS.map((entry) => {
             const count = items.filter(entry.match).length;
@@ -215,7 +292,7 @@ export function ApprovalsTab({ threadId }: ExperimentalThreadTabProps) {
       <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-4">
         {shown.length === 0 ? (
           <div className="px-2 py-8 text-center text-xs text-muted-foreground">
-            {items.length === 0 ? "No approval requests in this thread yet." : "Nothing here with this filter."}
+            {items.length === 0 ? "No approval requests in this thread yet." : "Nothing matches."}
           </div>
         ) : (
           groups.map((group) => (
@@ -223,7 +300,7 @@ export function ApprovalsTab({ threadId }: ExperimentalThreadTabProps) {
               <h4 className="px-2 pb-1 text-[11px] font-medium uppercase tracking-wide text-muted-foreground/70">{group.day}</h4>
               <ul className="flex flex-col">
                 {group.items.map((item) => (
-                  <HistoryRow key={item.interactionId} item={item} />
+                  <HistoryRow key={item.interactionId} item={item} now={now} focused={focused === item.interactionId} onFocused={clearFocus} />
                 ))}
               </ul>
             </section>
@@ -244,8 +321,19 @@ function Stat({ label, value }: { label: string; value: number | string }) {
   );
 }
 
-function HistoryRow({ item }: { item: HistoryItem }) {
+function HistoryRow({ item, now, focused, onFocused }: { item: HistoryItem; now: number; focused: boolean; onFocused: () => void }) {
   const [open, setOpen] = useState(item.status === "waiting");
+  const [flash, setFlash] = useState(false);
+  const ref = useRef<HTMLLIElement>(null);
+  useEffect(() => {
+    if (!focused) return;
+    setOpen(true);
+    setFlash(true);
+    ref.current?.scrollIntoView({ block: "center", behavior: "smooth" });
+    onFocused();
+    const timer = setTimeout(() => setFlash(false), 1600);
+    return () => clearTimeout(timer);
+  }, [focused, onFocused]);
   const status = statusOf(item);
   const by = DECIDED_BY[item.decidedBy];
   const meta = [
@@ -254,7 +342,7 @@ function HistoryRow({ item }: { item: HistoryItem }) {
     item.decidedBy !== "you" ? seconds(item.totalMs) : null,
   ].filter(Boolean);
   return (
-    <li>
+    <li ref={ref} className={cn("rounded-md transition-colors duration-700", flash && "bg-foreground/10")}>
       <button
         type="button"
         aria-expanded={open}
@@ -268,10 +356,40 @@ function HistoryRow({ item }: { item: HistoryItem }) {
           <span className={cn("font-mono text-xs text-foreground", open ? "break-all" : "line-clamp-2 break-all")}>{item.headline}</span>
           <span className="text-xs text-muted-foreground">{meta.join(" · ")}</span>
         </span>
-        <span className="shrink-0 pt-px text-[11px] tabular-nums text-muted-foreground">{clock(item.at)}</span>
+        <span className="shrink-0 pt-px text-[11px] tabular-nums text-muted-foreground" title={new Date(item.at).toLocaleString()}>
+          {ago(item.at, now)}
+        </span>
       </button>
       {open ? <HistoryDetails item={item} /> : null}
     </li>
+  );
+}
+
+/** Turn a request into a rule, so the next one like it is settled at once. */
+function RuleShortcut({ item }: { item: HistoryItem }) {
+  const rpc = useRpc<typeof rpcContract>();
+  const [done, setDone] = useState<string | null>(null);
+  const prefix = item.kind === "command" ? suggestPrefix(item.headline) : null;
+  if (prefix === null || item.decidedBy === "rule") return null;
+  const list = item.status === "denied" ? ("denyRules" as const) : ("allowRules" as const);
+  const verb = list === "denyRules" ? "Always deny" : "Always allow";
+  if (done) {
+    return <span className="text-[11px] text-muted-foreground">Added {done} to {verb}.</span>;
+  }
+  return (
+    <button
+      type="button"
+      className="inline-flex items-center gap-1 self-start rounded border border-border px-2 py-0.5 text-[11px] text-muted-foreground hover:bg-state-hover hover:text-foreground"
+      onClick={() => {
+        rpc.call("rule_add", { list, rule: prefix }).then(
+          (result) => setDone(result.added ? result.rule : `${result.rule} (already there)`),
+          () => setDone(null),
+        );
+      }}
+      title={`Adds command(${prefix}) to ${verb} in the plugin settings`}
+    >
+      {verb} <span className="font-mono text-foreground">{prefix}</span>
+    </button>
   );
 }
 
@@ -311,6 +429,7 @@ function HistoryDetails({ item }: { item: HistoryItem }) {
       ) : item.decidedBy === "you" && !item.leftToYou ? (
         <span className="text-muted-foreground">The reviewer was not on for this request, so it went straight to you.</span>
       ) : null}
+      {item.status === "allowed" || item.status === "denied" ? <RuleShortcut item={item} /> : null}
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-muted-foreground">
         <span>{item.kind}</span>
         {item.permissionMode ? <span>mode: {item.permissionMode}</span> : null}

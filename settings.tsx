@@ -511,120 +511,82 @@ function ThresholdSlider({ value, onSave }: { value: number; onSave: (value: num
 
 type RuleAction = "allowRules" | "guardedRules" | "denyRules";
 
-const ACTIONS: { value: RuleAction; label: string; tone: string }[] = [
-  { value: "allowRules", label: "Always allow", tone: "bg-emerald-500" },
-  { value: "guardedRules", label: "Only when I ask", tone: "bg-amber-500" },
-  { value: "denyRules", label: "Always deny", tone: "bg-red-500" },
+const RULE_FIELDS: { key: RuleAction; label: string; tone: string; description: string }[] = [
+  {
+    key: "allowRules",
+    label: "Always allow",
+    tone: "bg-emerald-500",
+    description: "Runs without asking. A command chained with && ; | is allowed only if every part is.",
+  },
+  {
+    key: "guardedRules",
+    label: "Deny unless I ask",
+    tone: "bg-amber-500",
+    description:
+      "Denied by default, but allowed when you ask for this very action in the thread, e.g. “run it with sudo” or “форс-пушни в main”. A general go-ahead does not count; Always allow does not cover these.",
+  },
+  {
+    key: "denyRules",
+    label: "Always deny",
+    tone: "bg-red-500",
+    description: "Never allowed, whatever you say in the thread. Deny beats every other rule and the model.",
+  },
 ];
 
-const ACTION_HELP: Record<RuleAction, string> = {
-  allowRules: "Runs without asking.",
-  guardedRules: "Denied unless your own message in the thread names this action, e.g. “run it with sudo”.",
-  denyRules: "Never runs, whatever you say.",
-};
-
-interface RuleRow {
-  action: RuleAction;
-  rule: string;
+/** One rule per line; a line without a kind is a command prefix. Comments (#) and blank lines are kept. */
+function normalizeRuleText(text: string): string {
+  return text
+    .split(/\r?\n/)
+    .map((line) => {
+      const trimmed = line.trim();
+      return trimmed === "" || trimmed.startsWith("#") ? line.trimEnd() : normalizeRule(trimmed);
+    })
+    .join("\n")
+    .replace(/\n+$/, "");
 }
 
-function splitRules(config: ReviewerConfig): RuleRow[] {
-  const rows: RuleRow[] = [];
-  for (const action of ["denyRules", "guardedRules", "allowRules"] as const) {
-    for (const line of config[action].split(/\r?\n/)) {
-      const rule = line.trim();
-      if (rule && !rule.startsWith("#")) rows.push({ action, rule });
-    }
-  }
-  return rows;
-}
-
-function joinRules(rows: RuleRow[]): Pick<ReviewerConfig, RuleAction> {
-  const pick = (action: RuleAction) =>
-    rows
-      .filter((row) => row.action === action)
-      .map((row) => row.rule)
-      .join("\n");
-  return { allowRules: pick("allowRules"), guardedRules: pick("guardedRules"), denyRules: pick("denyRules") };
-}
-
-/** `command(git status)` → kind "command", target "git status". */
-function describeRule(rule: string): { kind: string; target: string } {
-  const match = /^(command|tool|mcp|file)\((.*)\)$/.exec(rule);
-  return match ? { kind: match[1]!, target: match[2]! } : { kind: "?", target: rule };
+function RuleField({ field, value, onSave }: { field: (typeof RULE_FIELDS)[number]; value: string; onSave: (value: string) => Promise<unknown> }) {
+  const [draft, setDraft] = useState(value);
+  useEffect(() => setDraft(value), [value]);
+  const rows = Math.min(14, Math.max(3, draft.split("\n").length + 1));
+  return (
+    <div className="flex flex-col gap-1.5">
+      <span className="flex items-center gap-2 text-sm text-foreground">
+        <span className={cn("size-2 shrink-0 rounded-full", field.tone)} aria-hidden="true" />
+        {field.label}
+      </span>
+      <span className="text-xs text-muted-foreground">{field.description}</span>
+      <textarea
+        aria-label={field.label}
+        value={draft}
+        rows={rows}
+        spellCheck={false}
+        onChange={(event) => setDraft(event.target.value)}
+        onBlur={() => {
+          const next = normalizeRuleText(draft);
+          if (next !== value) void onSave(next);
+          else setDraft(value);
+        }}
+        className="w-full rounded-md border border-input bg-transparent p-2 font-mono text-xs leading-relaxed text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+      />
+    </div>
+  );
 }
 
 export function RulesSection() {
   const { state, error, save } = useConfig();
-  const [draft, setDraft] = useState("");
-  const [draftAction, setDraftAction] = useState<RuleAction>("allowRules");
-  const rows = useMemo(() => (state ? splitRules(state.config) : []), [state]);
-
   if (state === null) return <div className="text-sm text-muted-foreground">{error ?? "Loading…"}</div>;
-
-  const commit = (next: RuleRow[]) => void save(joinRules(next));
-  const add = () => {
-    const rule = normalizeRule(draft);
-    if (!rule) return;
-    commit([...rows.filter((row) => row.rule !== rule), { action: draftAction, rule }]);
-    setDraft("");
-  };
-
   return (
-    <div className="flex flex-col gap-3">
-      <ul className="divide-y divide-border rounded-lg border border-border">
-        {rows.length === 0 ? <li className="px-3 py-2.5 text-xs text-muted-foreground">No rules: the reviewer decides everything.</li> : null}
-        {rows.map((row, index) => {
-          const { kind, target } = describeRule(row.rule);
-          return (
-            <li key={`${row.action}:${row.rule}`} className="flex items-center gap-2 px-3 py-1.5">
-              <span className={cn("size-2 shrink-0 rounded-full", ACTIONS.find((action) => action.value === row.action)!.tone)} aria-hidden="true" />
-              <span className="w-16 shrink-0 text-xs text-muted-foreground">{kind}</span>
-              <span className="min-w-0 flex-1 truncate font-mono text-xs text-foreground" title={row.rule}>
-                {target}
-              </span>
-              <Select
-                label={`Action for ${row.rule}`}
-                value={row.action}
-                options={ACTIONS}
-                className="h-7 text-xs"
-                onChange={(action) => commit(rows.map((other, otherIndex) => (otherIndex === index ? { ...other, action } : other)))}
-              />
-              <button
-                type="button"
-                aria-label={`Remove ${row.rule}`}
-                className="rounded p-1 text-muted-foreground hover:bg-foreground/10 hover:text-foreground"
-                onClick={() => commit(rows.filter((_, otherIndex) => otherIndex !== index))}
-              >
-                <Icon name="Cancel01" fallback="Cancel01" className="size-3.5" aria-hidden="true" />
-              </button>
-            </li>
-          );
-        })}
-      </ul>
-      <form
-        className="flex flex-wrap items-center gap-2"
-        onSubmit={(event) => {
-          event.preventDefault();
-          add();
-        }}
-      >
-        <Input
-          value={draft}
-          onChange={(event) => setDraft(event.target.value)}
-          placeholder="git status, tool(read_*), mcp(github/*), file(/tmp/*)"
-          className="h-8 min-w-48 flex-1 font-mono text-xs"
-        />
-        <Select label="Action for the new rule" value={draftAction} options={ACTIONS} onChange={setDraftAction} />
-        <Button type="submit" size="sm" variant="outline" disabled={!draft.trim()}>
-          Add
-        </Button>
-      </form>
+    <div className="flex flex-col gap-4">
       <p className="text-xs text-muted-foreground">
-        {ACTIONS.find((action) => action.value === draftAction)!.label}: {ACTION_HELP[draftAction]} A plain command is a prefix:{" "}
-        <span className="font-mono">git push</span> also matches <span className="font-mono">git push origin main</span>. <span className="font-mono">*</span> is a
-        wildcard.
+        One rule per line: <span className="font-mono">command(git status)</span>, <span className="font-mono">tool(read_*)</span>,{" "}
+        <span className="font-mono">mcp(github/*)</span>, <span className="font-mono">file(/tmp/*)</span>. A command is a prefix and{" "}
+        <span className="font-mono">*</span> is a wildcard; a bare line such as <span className="font-mono">git log</span> becomes{" "}
+        <span className="font-mono">command(git log)</span>. Saved when you leave the field.
       </p>
+      {RULE_FIELDS.map((field) => (
+        <RuleField key={field.key} field={field} value={state.config[field.key]} onSave={(value) => save({ [field.key]: value })} />
+      ))}
       <RuleTester />
       <ErrorLine error={error} />
     </div>

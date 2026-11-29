@@ -60,7 +60,9 @@ Plan approvals and questions always stay with you.
 | A provider's own Auto | The provider decides first; turn on "Over its Auto" for that provider to let the reviewer settle what it escalates |
 | Ask, Accept edits | The thread's switch, else the provider's switch (on by default for providers without their own Auto) |
 
-In a thread you see:
+In a thread you see (the segment above the composer is a short summary; the
+**Approvals** tab in the side panel lists every approval request of the
+thread, who settled it and why, with the reviewer's stages and timings):
 
 - a row under the header while the reviewer checks a request, and the reason
   when it leaves the waiting approval card to you;

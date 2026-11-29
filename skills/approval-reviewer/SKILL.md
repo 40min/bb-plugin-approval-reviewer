@@ -32,6 +32,7 @@ bb approval-reviewer providers [<provider> manual|auto on|off | <provider> defau
                                                        # where each provider is reviewed
 bb approval-reviewer pre-screen [off|<service> [<model>|default]] [--below 0.05]
 bb approval-reviewer parallel [--total 4] [--per-thread 2] [--idle 15]   # reviews at once; idle cleanup
+bb approval-reviewer history [--thread <id>] [--limit 30] [--json]       # every request, who settled it, why
 ```
 
 Without `--thread` the current thread (`BB_THREAD_ID`) is used.

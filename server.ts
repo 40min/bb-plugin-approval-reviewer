@@ -80,6 +80,33 @@ const threadStateSchema = z.object({
 });
 export type ThreadReviewState = z.infer<typeof threadStateSchema>;
 
+const historyStepSchema = z.object({ stage: z.string(), result: z.string(), ms: z.number().nullable(), note: z.string().nullable() });
+const historyItemSchema = z.object({
+  interactionId: z.string(),
+  at: z.number(),
+  settledAt: z.number().nullable(),
+  /** What the agent asked for: the command, tool, file change or permission. */
+  kind: z.string(),
+  headline: z.string(),
+  cwd: z.string().nullable(),
+  /** The agent's own stated reason, when it gave one. */
+  agentReason: z.string().nullable(),
+  status: z.enum(["allowed", "denied", "waiting", "reviewing", "cancelled"]),
+  /** Who settled it: a rule, a precedent, the pre-screen, the reviewer model, or you. */
+  decidedBy: z.enum(["rule", "precedent", "decision-model", "model", "you", "none"]),
+  /** The reviewer's explanation (or which rule matched). */
+  reason: z.string().nullable(),
+  /** The reviewer passed it to you and you then decided. */
+  leftToYou: z.boolean(),
+  permissionMode: z.string().nullable(),
+  totalMs: z.number().nullable(),
+  preScreenP: z.number().nullable(),
+  steps: z.array(historyStepSchema),
+});
+export type HistoryItem = z.infer<typeof historyItemSchema>;
+const historySchema = z.object({ items: z.array(historyItemSchema), truncated: z.boolean() });
+export type ThreadHistory = z.infer<typeof historySchema>;
+
 /** Who answers when no rule decides. Stored in the plugin's KV store, edited in its settings section. */
 const reviewerChoiceSchema = z.discriminatedUnion("kind", [
   z.object({
@@ -241,6 +268,10 @@ export const rpcContract = defineRpcContract({
   pool_status: {
     input: z.null(),
     output: poolStatusSchema,
+  },
+  thread_history: {
+    input: z.object({ threadId: z.string().min(1), limit: z.number().int().min(1).max(500).optional() }),
+    output: historySchema,
   },
 });
 
@@ -1374,6 +1405,103 @@ export default async function plugin(bb: BbPluginApi) {
     }
   });
 
+  function stepNote(step: TraceStep): string | null {
+    const detail = (step.detail ?? {}) as Record<string, unknown>;
+    if (step.stage === "pre-screen" && typeof detail.needsHuman === "number") return `p=${detail.needsHuman.toFixed(2)} vs ${detail.threshold}`;
+    if (step.stage === "pre-screen" && typeof detail.error === "string") return detail.error;
+    if (step.stage === "reviewer" && typeof detail.kind === "string") return `${detail.kind}${typeof detail.model === "string" ? ` · ${detail.model}` : ""}`;
+    if (step.stage === "reviewer" && typeof detail.error === "string") return detail.error;
+    if (step.stage === "queue" && typeof detail.waiting === "number") return `${detail.running} running, ${detail.waiting} waiting`;
+    if (typeof detail.rule === "string") return detail.rule;
+    return null;
+  }
+
+  /**
+   * Every approval request of a thread, newest first: what the agent asked,
+   * who settled it and why, with the reviewer's stages. Built from the
+   * thread's interaction events (so requests you settled yourself are there
+   * too) joined with this plugin's traces.
+   */
+  async function threadHistory(threadId: string, limit: number): Promise<ThreadHistory> {
+    interface Seen {
+      at: number;
+      settledAt: number | null;
+      status: string;
+      resolution: unknown;
+      payload: unknown;
+    }
+    const seen = new Map<string, Seen>();
+    let beforeSeq: number | null = null;
+    let pages = 0;
+    let truncated = false;
+    for (;;) {
+      const rows = await bb.sdk.threads.events.list({
+        threadId,
+        types: ["system/interaction/lifecycle"],
+        order: "desc",
+        limit: "500",
+        ...(beforeSeq !== null ? { beforeSeq: String(beforeSeq) } : {}),
+      });
+      for (const row of rows) {
+        const interaction = (row.data as { interaction?: { id?: string; status?: string; resolution?: unknown; payload?: { kind?: string } } }).interaction;
+        if (!interaction?.id || interaction.payload?.kind !== "approval") continue;
+        const entry = seen.get(interaction.id);
+        if (!entry) {
+          seen.set(interaction.id, {
+            at: row.createdAt,
+            settledAt: interaction.status === "resolved" || interaction.status === "cancelled" || interaction.status === "expired" ? row.createdAt : null,
+            status: interaction.status ?? "pending",
+            resolution: interaction.resolution ?? null,
+            payload: interaction.payload,
+          });
+        } else {
+          entry.at = Math.min(entry.at, row.createdAt);
+        }
+      }
+      pages += 1;
+      if (rows.length < 500) break;
+      if (pages >= 6 || seen.size >= limit) {
+        truncated = true;
+        break;
+      }
+      beforeSeq = rows[rows.length - 1]!.seq;
+    }
+    const traces = new Map(selectTraces({ threadId, limit: 2000 }).map((row) => [row.interaction_id, row]));
+    const stored = await readStored(threadId);
+    const items: HistoryItem[] = [];
+    for (const [interactionId, entry] of seen) {
+      const request = summarizeApproval(entry.payload);
+      const trace = traces.get(interactionId);
+      const steps = trace ? (JSON.parse(trace.steps_json) as TraceStep[]) : [];
+      const preScreen = steps.find((step) => step.stage === "pre-screen");
+      const p = (preScreen?.detail as { needsHuman?: unknown } | undefined)?.needsHuman;
+      const decision = (entry.resolution as { decision?: unknown } | null)?.decision;
+      const resolved = entry.status === "resolved";
+      const allowed = resolved && (decision === "allow_once" || decision === "allow_for_session" || decision === "accept");
+      const pluginSettled = trace !== undefined && trace.decision !== "ask";
+      const reviewingNow = stored.reviewing != null && !resolved && entry.status !== "cancelled" && entry.status !== "expired" && inFlight.has(`${threadId}:${interactionId}`);
+      items.push({
+        interactionId,
+        at: entry.at,
+        settledAt: entry.settledAt,
+        kind: request?.kind ?? "other",
+        headline: request?.headline ?? "Approval request",
+        cwd: request?.cwd ?? null,
+        agentReason: (entry.payload as { reason?: unknown } | null)?.reason && typeof (entry.payload as { reason?: unknown }).reason === "string" ? ((entry.payload as { reason: string }).reason) : null,
+        status: resolved ? (allowed ? "allowed" : "denied") : entry.status === "cancelled" || entry.status === "expired" ? "cancelled" : reviewingNow ? "reviewing" : "waiting",
+        decidedBy: !resolved ? "none" : pluginSettled ? (trace!.decided_by as HistoryItem["decidedBy"]) : "you",
+        reason: trace?.reason ?? null,
+        leftToYou: trace?.decision === "ask",
+        permissionMode: trace?.permission_mode ?? null,
+        totalMs: trace?.total_ms ?? null,
+        preScreenP: typeof p === "number" ? p : null,
+        steps: steps.map((step) => ({ stage: step.stage, result: step.result, ms: step.ms ?? null, note: stepNote(step) })),
+      });
+    }
+    items.sort((left, right) => right.at - left.at);
+    return { items: items.slice(0, limit), truncated: truncated || items.length > limit };
+  }
+
   bb.rpc.register(rpcContract, {
     thread_state: ({ threadId }) => threadState(threadId),
     set_override: ({ threadId, mode }) => setOverride(threadId, mode),
@@ -1395,6 +1523,7 @@ export default async function plugin(bb: BbPluginApi) {
     },
     rule_check: async ({ command }) => checkRules(await readConfig(), command.trim()),
     pool_status: () => poolStatus(),
+    thread_history: ({ threadId, limit }) => threadHistory(threadId, limit ?? 200),
   });
 
   const usage = [
@@ -1406,6 +1535,7 @@ export default async function plugin(bb: BbPluginApi) {
     "                                                         Show or set who reviews, e.g. claude-code/claude-haiku-5-5 low",
     "  bb approval-reviewer providers [<provider> manual|auto on|off | <provider> default]",
     "                                                         Where each provider is reviewed: in Ask and Accept edits (manual), and over its own Auto",
+    "  bb approval-reviewer history [--thread <id>] [--limit 30] [--json]   Every approval request of a thread: who settled it, why, how long",
     "  bb approval-reviewer parallel [--total 4] [--per-thread 2] [--idle 15]",
     "                                                         Show or set how many model reviews run at once, and when idle reviewer threads close (minutes; 0 = right away)",
     "  bb approval-reviewer pre-screen [off|<service> [<model>|default]] [--below 0.05]",
@@ -1445,6 +1575,7 @@ export default async function plugin(bb: BbPluginApi) {
         usage: "bb approval-reviewer set-decision-key <env-file> [VAR]",
       },
       { name: "providers", summary: "Where each provider is reviewed: Ask and Accept edits, and over its own Auto", usage: "bb approval-reviewer providers [<provider> manual|auto on|off | <provider> default]" },
+      { name: "history", summary: "Every approval request of a thread and who settled it", usage: "bb approval-reviewer history [--thread <id>] [--limit 30] [--json]" },
       { name: "parallel", summary: "Show or set parallel reviews and idle reviewer cleanup", usage: "bb approval-reviewer parallel [--total 4] [--per-thread 2] [--idle 15]" },
       { name: "pre-screen", summary: "Show or set the decision-model pre-screen", usage: "bb approval-reviewer pre-screen [off|<service> [<model>|default]] [--below 0.05]" },
       { name: "trace", summary: "Recent decisions with every stage and its timing", usage: "bb approval-reviewer trace [--thread <id>|--all] [--limit 20] [--json]" },
@@ -1572,6 +1703,19 @@ export default async function plugin(bb: BbPluginApi) {
               `  ${row.id.padEnd(20)} Ask/Accept edits: ${row.manual ? "on " : "off"}  Auto: ${row.hasAuto ? (row.auto ? "on" : "off") : "—"}${row.installed ? "" : "  (not installed)"}`,
           );
           return out(rows, lines.join("\n"));
+        }
+        case "history": {
+          if (!threadId) return { exitCode: 1, stderr: "No thread: pass --thread <id> or run inside a bb thread." };
+          const limitFlag = operands.indexOf("--limit");
+          const limit = Math.min(500, Math.max(1, Number(limitFlag >= 0 ? operands[limitFlag + 1] : 30) || 30));
+          const history = await threadHistory(threadId, limit);
+          const lines = history.items.map((item) => {
+            const who = item.decidedBy === "none" ? "" : ` by ${item.decidedBy}`;
+            const ms = item.totalMs !== null && item.decidedBy !== "you" ? ` ${item.totalMs}ms` : "";
+            const p = item.preScreenP !== null ? ` p=${item.preScreenP.toFixed(2)}` : "";
+            return `${new Date(item.at).toISOString()}  ${item.status.padEnd(9)}${who}${ms}${p}${item.leftToYou ? " (passed to you)" : ""}  ${item.headline.slice(0, 120)}`;
+          });
+          return out(history, lines.length ? lines.join("\n") : "No approval requests in this thread.");
         }
         case "parallel": {
           const flag = (name: string) => {

@@ -1,16 +1,18 @@
 // Approval Reviewer frontend: a segment in the context row above a thread's
-// composer (is the reviewer on here, who reviews, what it decided, a per-thread
-// switch) and the settings sections from ./settings.
+// composer (a short summary and the per-thread switch), the Approvals tab in
+// the side panel (./panel) and the settings sections (./settings).
 import { useCallback, useEffect, useState } from "react";
 import {
   definePluginApp,
+  experimental_useAppPanel,
   useRealtime,
   useRpc,
   type ExperimentalThreadContextSegmentInput,
   type ExperimentalThreadHeaderRowProps,
   type ExperimentalThreadContextSegmentProps,
 } from "@get-bb/plugin-sdk/app";
-import type { ReviewRecord, ThreadReviewState, rpcContract } from "./server";
+import type { ThreadReviewState, rpcContract } from "./server";
+import { APPROVALS_TAB, ApprovalsTab, statusOf, useThreadHistory } from "./panel";
 import { AdvancedSection, ParallelSection, ProvidersSection, ReviewerSection, RulesSection } from "./settings";
 import { Icon } from "@/components/ui/icon";
 import { cn } from "@/lib/utils";
@@ -77,73 +79,66 @@ function Summary({ threadId, isExpanded, onToggle }: ExperimentalThreadContextSe
   );
 }
 
-function ModeButton({ active, onClick, children }: { active: boolean; onClick: () => void; children: string }) {
-  return (
-    <button
-      type="button"
-      onClick={onClick}
-      aria-pressed={active}
-      className={cn(
-        "rounded border px-2 py-0.5 text-xs",
-        active ? "border-foreground/40 bg-foreground/10 text-foreground" : "border-border text-muted-foreground hover:text-foreground",
-      )}
-    >
-      {children}
-    </button>
-  );
-}
+const MODES: { value: "default" | "on" | "off"; label: string }[] = [
+  { value: "default", label: "Default" },
+  { value: "on", label: "On" },
+  { value: "off", label: "Off" },
+];
 
-function RecordRow({ entry }: { entry: ReviewRecord }) {
-  const icon = entry.decision === "allow" ? "SecurityCheck" : entry.decision === "deny" ? "Lock" : "FileQuestion";
-  const verb = entry.decision === "allow" ? "Allowed" : entry.decision === "deny" ? "Denied" : "Left to you";
-  return (
-    <li className="flex items-start gap-2 py-1 text-xs">
-      <Icon name={icon} fallback="Lock" className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
-      <div className="min-w-0">
-        <div className="truncate font-mono text-foreground">{entry.headline}</div>
-        <div className="text-muted-foreground">
-          {verb} by {entry.by} · {new Date(entry.at).toLocaleTimeString()} · {entry.reason}
-        </div>
-      </div>
-    </li>
-  );
-}
-
+/**
+ * The short version: is the reviewer on here and why, the thread switch, and
+ * the latest request. Everything else is in the Approvals tab of the side panel.
+ */
 function Details({ threadId, isExpanded }: ExperimentalThreadContextSegmentProps) {
   const { state, setMode } = useReviewState(threadId);
+  const { history } = useThreadHistory(threadId, isExpanded);
+  const panel = experimental_useAppPanel();
   if (!isExpanded || state === null) return null;
+  const latest = history?.items[0] ?? null;
+  const latestStatus = latest ? statusOf(latest) : null;
+  const open = () => panel.openTab({ tab: APPROVALS_TAB, title: "Approvals" });
   return (
-    <div className="flex max-h-64 flex-col gap-2 overflow-y-auto px-3 pb-2 pt-1">
-      <div className="text-xs text-muted-foreground">{state.why}. Approvals the reviewer does not settle stay with you.</div>
-      <div className="text-xs text-muted-foreground">
-        Reviewer: <span className="text-foreground">{state.reviewer}</span>
-      </div>
-      <div className="flex flex-wrap items-center gap-1.5">
-        <span className="text-xs text-muted-foreground">This thread:</span>
-        <ModeButton active={state.override === null} onClick={() => setMode("default")}>
-          Default
-        </ModeButton>
-        <ModeButton active={state.override === "on"} onClick={() => setMode("on")}>
-          On
-        </ModeButton>
-        <ModeButton active={state.override === "off"} onClick={() => setMode("off")}>
-          Off
-        </ModeButton>
-      </div>
-      {state.reviewing ? (
-        <div className="text-xs">
-          Reviewing: <span className="font-mono">{state.reviewing.headline}</span>
+    <div className="flex flex-col gap-2 px-3 pb-2.5 pt-1 text-xs">
+      <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5">
+        <span className="min-w-0 text-muted-foreground">
+          {state.why} · <span className="text-foreground">{state.reviewer}</span>
+        </span>
+        <div role="radiogroup" aria-label="Reviewer for this thread" className="inline-flex shrink-0 items-center gap-1">
+          <span className="mr-1 text-muted-foreground">This thread</span>
+          <span className="inline-flex rounded-md border border-border p-0.5">
+            {MODES.map((mode) => {
+              const selected = (state.override ?? "default") === mode.value;
+              return (
+                <button
+                  key={mode.value}
+                  type="button"
+                  role="radio"
+                  aria-checked={selected}
+                  onClick={() => setMode(mode.value)}
+                  className={cn("rounded px-2 py-0.5", selected ? "bg-foreground/10 text-foreground" : "text-muted-foreground hover:text-foreground")}
+                >
+                  {mode.label}
+                </button>
+              );
+            })}
+          </span>
         </div>
-      ) : null}
-      {state.recent.length > 0 ? (
-        <ul className="divide-y divide-border">
-          {state.recent.map((entry) => (
-            <RecordRow key={`${entry.interactionId}-${entry.at}`} entry={entry} />
-          ))}
-        </ul>
-      ) : (
-        <div className="text-xs text-muted-foreground">No decisions yet.</div>
-      )}
+      </div>
+      <div className="flex items-center gap-2">
+        {latest && latestStatus ? (
+          <button type="button" onClick={open} className="flex min-w-0 flex-1 items-center gap-2 rounded px-1 py-0.5 text-left hover:bg-state-hover" title={latest.reason ?? undefined}>
+            <span className={cn("size-2 shrink-0 rounded-full", latestStatus.tone === "good" ? "bg-emerald-500" : latestStatus.tone === "bad" ? "bg-red-500" : latestStatus.tone === "warn" ? "bg-amber-500" : latestStatus.tone === "info" ? "animate-pulse bg-sky-500" : "bg-muted-foreground/50")} aria-hidden="true" />
+            <span className="min-w-0 truncate font-mono text-foreground">{latest.headline}</span>
+            <span className="shrink-0 text-muted-foreground">{latestStatus.label}</span>
+          </button>
+        ) : (
+          <span className="flex-1 text-muted-foreground">No approval requests yet.</span>
+        )}
+        <button type="button" onClick={open} className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-muted-foreground hover:bg-state-hover hover:text-foreground">
+          History{history && history.items.length > 0 ? <span className="tabular-nums opacity-70">{history.items.length}</span> : null}
+          <Icon name="ArrowRight01" fallback="ArrowRight01" className="size-3.5" aria-hidden="true" />
+        </button>
+      </div>
     </div>
   );
 }
@@ -209,6 +204,14 @@ export default definePluginApp((app) => {
     id: "advanced",
     title: "Advanced",
     component: AdvancedSection,
+  });
+  app.slots.experimental_tab({
+    ...APPROVALS_TAB,
+    title: "Approvals",
+    icon: "SecurityCheck",
+    tooltip: "Approval requests in this thread and who settled them",
+    layout: "flush",
+    component: ApprovalsTab,
   });
   app.slots.experimental_threadContextSegment({
     id: "approval-reviewer",

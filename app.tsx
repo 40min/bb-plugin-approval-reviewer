@@ -59,7 +59,7 @@ function Summary({ threadId, isExpanded, onToggle }: ExperimentalThreadContextSe
       onClick={onToggle}
       aria-expanded={isExpanded}
       title={state.why}
-      className="inline-flex min-w-0 items-center gap-1.5 rounded px-1 text-xs text-muted-foreground hover:text-foreground"
+      className="inline-flex min-h-6 min-w-0 items-center gap-1.5 rounded px-2 py-1 text-xs text-muted-foreground hover:bg-state-hover hover:text-foreground"
     >
       <Icon
         name={state.active ? "SecurityCheck" : "SquareUnlock02"}

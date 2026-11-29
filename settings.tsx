@@ -431,7 +431,7 @@ function PreScreen() {
               </form>
             ) : (
               <div className="flex h-8 items-center gap-2 text-sm">
-                <Icon name="Tick02" fallback="Tick02" className="size-3.5 text-foreground" aria-hidden="true" />
+                <Icon name="Check" fallback="Check" className="size-3.5 text-foreground" aria-hidden="true" />
                 <span className="text-foreground">Saved</span>
                 <span className="text-muted-foreground">·</span>
                 <button type="button" className="text-xs text-muted-foreground underline underline-offset-2 hover:text-foreground" onClick={() => setReplacingKey(true)}>
@@ -833,7 +833,7 @@ export function AdvancedSection() {
         onClick={() => setOpen(!open)}
         className="flex items-center gap-1.5 self-start text-sm text-muted-foreground hover:text-foreground"
       >
-        <Icon name={open ? "ArrowDown01" : "ArrowRight01"} fallback="ArrowRight01" className="size-3.5" aria-hidden="true" />
+        <Icon name={open ? "ChevronDown" : "ChevronRight"} fallback="ChevronRight" className="size-3.5" aria-hidden="true" />
         Reviewer instructions and timeout
         {custom ? <span className="rounded bg-foreground/10 px-1.5 py-0.5 text-[10px] text-foreground">custom instructions</span> : null}
       </button>

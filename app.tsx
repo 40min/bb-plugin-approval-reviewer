@@ -1,7 +1,8 @@
 // Approval Reviewer frontend: a segment in the context row above a thread's
 // composer (a short summary and the per-thread switch), the Approvals tab in
 // the side panel (./panel) and the settings sections (./settings).
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   definePluginApp,
   experimental_useAppPanel,
@@ -109,10 +110,102 @@ const WHO_SHORT: Record<HistoryItem["decidedBy"], string> = {
   none: "",
 };
 
+/** "claude-code · claude-sonnet-5-5" → "Sonnet 5.5"; other labels stay short. */
+function shortReviewer(label: string): string {
+  if (label.startsWith("Same as this thread")) return "Thread's model";
+  if (!label.includes(" · ")) return label;
+  const model = label.split(" · ").pop()!.replace(/^claude-/, "");
+  const pretty = model.replace(/-(\d+)-(\d+)$/, " $1.$2").replace(/-(\d+)$/, " $1").replace(/-/g, " ");
+  return pretty.charAt(0).toUpperCase() + pretty.slice(1);
+}
+
+/** Where the reviewer stands in this thread, in two or three words. */
+function modeLabel(state: ThreadReviewState): string {
+  if (state.permissionMode === "full") return "Full access";
+  if (state.permissionMode === "auto") return state.active ? "Over Auto" : "Auto decides";
+  return state.active ? "Reviews requests" : "Off here";
+}
+
+/** The reviewer's reasoning, shown above a row on hover. Portaled so the context card does not clip it. */
+function ReasonCard({ item, anchor }: { item: HistoryItem; anchor: DOMRect }) {
+  const status = statusOf(item);
+  const stages = item.steps
+    .filter((step) => step.stage === "pre-screen" || step.stage === "queue" || step.stage === "reviewer")
+    .map((step) => `${step.stage === "pre-screen" ? "pre-screen" : step.stage}${step.note ? ` ${step.note}` : ""}${step.ms !== null ? ` · ${step.ms < 1000 ? `${step.ms} ms` : `${(step.ms / 1000).toFixed(1)} s`}` : ""}`);
+  const width = Math.min(440, Math.max(280, anchor.width));
+  const left = Math.max(8, Math.min(anchor.left, window.innerWidth - width - 8));
+  return createPortal(
+    <div
+      role="tooltip"
+      style={{ position: "fixed", left, bottom: window.innerHeight - anchor.top + 6, width, zIndex: 60 }}
+      className="pointer-events-none flex flex-col gap-1.5 rounded-lg border border-border bg-popover p-3 text-xs text-popover-foreground shadow-lg"
+    >
+      <div className="flex items-center gap-2 text-[11px] text-muted-foreground">
+        <span className={cn("size-2 rounded-full", TONE_DOT[status.tone])} aria-hidden="true" />
+        <span>
+          {item.leftToYou ? "Reviewer passed it to you" : `${status.label} by the reviewer`}
+          {item.totalMs !== null ? ` · ${(item.totalMs / 1000).toFixed(1)} s` : ""}
+        </span>
+      </div>
+      <div className="line-clamp-6 whitespace-pre-wrap leading-snug text-foreground">{item.reason}</div>
+      {stages.length ? <div className="text-[11px] text-muted-foreground">{stages.join(" → ")}</div> : null}
+    </div>,
+    document.body,
+  );
+}
+
+function RecentRow({ item, now, onOpen }: { item: HistoryItem; now: number; onOpen: () => void }) {
+  const [anchor, setAnchor] = useState<DOMRect | null>(null);
+  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const status = statusOf(item);
+  const byReviewer = (item.decidedBy === "model" || item.leftToYou) && item.reason !== null;
+  const who =
+    item.status === "waiting" ? "needs you" : item.status === "reviewing" ? "reviewing…" : item.status === "cancelled" ? "cancelled" : WHO_SHORT[item.decidedBy];
+  const hide = () => {
+    if (timer.current) clearTimeout(timer.current);
+    setAnchor(null);
+  };
+  useEffect(() => hide, []);
+  return (
+    <li>
+      <button
+        type="button"
+        onClick={() => {
+          hide();
+          onOpen();
+        }}
+        onMouseEnter={(event) => {
+          if (!byReviewer) return;
+          const target = event.currentTarget;
+          timer.current = setTimeout(() => setAnchor(target.getBoundingClientRect()), 350);
+        }}
+        onMouseLeave={hide}
+        title={byReviewer ? undefined : (item.reason ?? item.headline)}
+        className="flex w-full min-w-0 items-center gap-2 rounded px-1 py-[3px] text-left hover:bg-state-hover"
+      >
+        <span className={cn("size-1.5 shrink-0 rounded-full", TONE_DOT[status.tone])} aria-hidden="true" />
+        <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-foreground/90">{item.headline}</span>
+        <span
+          className={cn(
+            "shrink-0 text-[11px]",
+            item.status === "waiting" ? "text-amber-500" : item.status === "denied" ? "text-red-500" : "text-muted-foreground",
+            byReviewer && "underline decoration-dotted decoration-muted-foreground/50 underline-offset-2",
+          )}
+        >
+          {who}
+        </span>
+        <span className="w-10 shrink-0 text-right text-[11px] tabular-nums text-muted-foreground/70">{ago(item.at, now)}</span>
+      </button>
+      {anchor ? <ReasonCard item={item} anchor={anchor} /> : null}
+    </li>
+  );
+}
+
 /**
- * The short version: why the reviewer is on or off here, who reviews, the
- * thread switch and the last few requests (one waiting for you first). A
- * click on a request opens it in the Approvals tab of the side panel.
+ * The short version: where the reviewer stands here and with which model,
+ * the thread switch, and the last few requests (one waiting for you first).
+ * Hover a reviewer's decision for its reasoning; click a request to open it
+ * in the Approvals tab of the side panel.
  */
 function Details({ threadId, isExpanded }: ExperimentalThreadContextSegmentProps) {
   const { state, setMode } = useReviewState(threadId);
@@ -128,68 +221,47 @@ function Details({ threadId, isExpanded }: ExperimentalThreadContextSegmentProps
     panel.openTab({ tab: APPROVALS_TAB, title: "Approvals" });
   };
   return (
-    <div className="flex flex-col gap-1.5 px-3 pb-2 pt-1 text-xs">
-      <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5">
-        <span className="min-w-0 text-muted-foreground">
-          {state.why} · <span className="text-foreground">{state.reviewer}</span>
+    <div className="flex flex-col gap-1 px-3 pb-2 pt-0.5">
+      <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px]">
+        <span className="min-w-0 flex-1 truncate text-muted-foreground" title={`${state.why}. Reviewer: ${state.reviewer}`}>
+          <span className="text-foreground/90">{modeLabel(state)}</span> · {shortReviewer(state.reviewer)}
         </span>
-        <div role="radiogroup" aria-label="Reviewer for this thread" className="inline-flex shrink-0 items-center gap-1.5">
-          <span className="text-muted-foreground">This thread</span>
-          <span className="inline-flex rounded-md border border-border p-0.5">
-            {MODES.map((mode) => {
-              const selected = (state.override ?? "default") === mode.value;
-              return (
-                <button
-                  key={mode.value}
-                  type="button"
-                  role="radio"
-                  aria-checked={selected}
-                  onClick={() => setMode(mode.value)}
-                  className={cn("rounded px-2 py-0.5", selected ? "bg-foreground/10 text-foreground" : "text-muted-foreground hover:text-foreground")}
-                >
-                  {mode.label}
-                </button>
-              );
-            })}
-          </span>
-        </div>
-      </div>
-      {recent.length > 0 ? (
-        <ul className="-mx-1 flex flex-col">
-          {recent.map((item) => {
-            const status = statusOf(item);
-            const who = item.status === "allowed" || item.status === "denied" ? `${status.label.toLowerCase()} · ${WHO_SHORT[item.decidedBy]}` : status.label;
+        <span role="radiogroup" aria-label="Reviewer for this thread" className="inline-flex shrink-0 rounded-md border border-border p-px">
+          {MODES.map((mode) => {
+            const selected = (state.override ?? "default") === mode.value;
             return (
-              <li key={item.interactionId}>
-                <button
-                  type="button"
-                  onClick={() => openTab(item.interactionId)}
-                  title={item.reason ?? item.headline}
-                  className="flex w-full min-w-0 items-center gap-2 rounded px-1 py-1 text-left hover:bg-state-hover"
-                >
-                  <span className={cn("size-2 shrink-0 rounded-full", TONE_DOT[status.tone])} aria-hidden="true" />
-                  <span className="min-w-0 flex-1 truncate font-mono text-foreground">{item.headline}</span>
-                  <span className={cn("shrink-0", item.status === "waiting" ? "text-amber-500" : "text-muted-foreground")}>{who}</span>
-                  <span className="w-12 shrink-0 text-right tabular-nums text-muted-foreground/70" title={new Date(item.at).toLocaleString()}>
-                    {ago(item.at, now)}
-                  </span>
-                </button>
-              </li>
+              <button
+                key={mode.value}
+                type="button"
+                role="radio"
+                aria-checked={selected}
+                title={mode.value === "default" ? "Follow the plugin settings for this provider" : `Turn the reviewer ${mode.value} for this thread`}
+                onClick={() => setMode(mode.value)}
+                className={cn("rounded px-1.5 py-px", selected ? "bg-foreground/10 text-foreground" : "text-muted-foreground hover:text-foreground")}
+              >
+                {mode.label}
+              </button>
             );
           })}
-        </ul>
-      ) : history ? (
-        <span className="text-muted-foreground">No approval requests in this thread yet.</span>
-      ) : null}
-      {items.length > 0 ? (
+        </span>
         <button
           type="button"
           onClick={() => openTab()}
-          className="inline-flex items-center gap-1 self-start rounded px-1 py-0.5 text-muted-foreground hover:bg-state-hover hover:text-foreground"
+          className="inline-flex shrink-0 items-center gap-0.5 rounded px-1 py-px text-muted-foreground hover:bg-state-hover hover:text-foreground"
+          title="Every approval request in this thread, in the side panel"
         >
-          {items.length > recent.length ? `All ${items.length} in history` : "Open history"}
-          <Icon name="ArrowRight01" fallback="ArrowRight01" className="size-3.5" aria-hidden="true" />
+          History{items.length > 0 ? <span className="tabular-nums opacity-70">&nbsp;{items.length}</span> : null}
+          <Icon name="ChevronRight" fallback="ChevronRight" className="size-3" aria-hidden="true" />
         </button>
+      </div>
+      {recent.length > 0 ? (
+        <ul className="-mx-1 flex flex-col">
+          {recent.map((item) => (
+            <RecentRow key={item.interactionId} item={item} now={now} onOpen={() => openTab(item.interactionId)} />
+          ))}
+        </ul>
+      ) : history ? (
+        <span className="text-[11px] text-muted-foreground">No approval requests in this thread yet.</span>
       ) : null}
     </div>
   );

@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { CONTEXT_LIMITS, actionKeywords, actionTerms, matchingRule, ruleTermGroups, userAskedFor, applyRules, buildReviewerPrompt, findPrecedents, parseProviderOverrides, parseRules, parseVerdict, reviewerActive, selectUserContext, splitCommand, summarizeApproval } from "./core.ts";
+import { CONTEXT_LIMITS, actionKeywords, actionTerms, matchingRule, ruleTermGroups, userAskedFor, applyRules, buildReviewerPrompt, findPrecedents, defaultProviderScope, normalizeRule, parseRules, parseVerdict, reviewerActive, selectUserContext, splitCommand, summarizeApproval } from "./core.ts";
 
 const command = (line) => summarizeApproval({ kind: "approval", reason: null, availableDecisions: ["allow_once", "deny"], subject: { kind: "command", itemId: "i", command: line, cwd: "/w", actions: [], sessionGrant: null } });
 const tool = (name, title) => summarizeApproval({ kind: "approval", reason: "needs it", availableDecisions: ["allow_once", "deny"], subject: { kind: "tool_use", itemId: "i", tool: name, presentation: { label: "x", icon: "x", ...(title ? { title } : {}) } } });
@@ -111,17 +111,21 @@ test("precedents: the user's exact earlier decision, and similar ones newest fir
   assert.equal(findPrecedents(command("ls"), past).exactUser, null);
 });
 
-test("scope: full and native auto are left alone; thread beats provider beats default", () => {
-  const base = { permissionMode: "accept-edits", providerId: "p", providerHasAuto: false, threadOverride: null, providerOverride: null, defaultScope: "providers-without-auto", reviewNativeAutoEscalations: false };
+test("scope: full access is never reviewed; Auto follows the provider switch; a thread switch beats the provider in Ask and Accept edits", () => {
+  const base = { permissionMode: "accept-edits", providerId: "p", threadOverride: null, provider: { manual: true, auto: false } };
   assert.equal(reviewerActive({ ...base, permissionMode: "full", threadOverride: "on" }).active, false);
-  assert.equal(reviewerActive({ ...base, permissionMode: "auto", providerHasAuto: true }).active, false);
-  assert.equal(reviewerActive({ ...base, permissionMode: "auto", providerHasAuto: true, reviewNativeAutoEscalations: true }).active, true);
+  assert.equal(reviewerActive({ ...base, permissionMode: "auto" }).active, false);
+  assert.equal(reviewerActive({ ...base, permissionMode: "auto", provider: { manual: false, auto: true } }).active, true);
+  assert.equal(reviewerActive({ ...base, permissionMode: "auto", threadOverride: "off", provider: { manual: true, auto: true } }).active, true);
   assert.equal(reviewerActive(base).active, true);
-  assert.equal(reviewerActive({ ...base, providerHasAuto: true }).active, false);
-  assert.equal(reviewerActive({ ...base, providerHasAuto: true, providerOverride: "on" }).active, true);
-  assert.equal(reviewerActive({ ...base, providerOverride: "on", threadOverride: "off" }).active, false);
-  assert.equal(reviewerActive({ ...base, defaultScope: "none" }).active, false);
-  assert.deepEqual([...parseProviderOverrides("antigravity-plus=on\nbad line\nopencode = OFF # x")], [["antigravity-plus", "on"], ["opencode", "off"]]);
+  assert.equal(reviewerActive({ ...base, provider: { manual: false, auto: true } }).active, false);
+  assert.equal(reviewerActive({ ...base, threadOverride: "off" }).active, false);
+  assert.equal(reviewerActive({ ...base, provider: { manual: false, auto: false }, threadOverride: "on" }).active, true);
+  assert.deepEqual(defaultProviderScope(true), { manual: false, auto: false });
+  assert.deepEqual(defaultProviderScope(false), { manual: true, auto: false });
+  assert.equal(normalizeRule(" git status "), "command(git status)");
+  assert.equal(normalizeRule("mcp(github/*)"), "mcp(github/*)");
+  assert.equal(normalizeRule("  "), "");
 });
 
 test("a custom policy replaces the default; the injection guard, context and reply format stay", () => {

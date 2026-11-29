@@ -34,7 +34,7 @@ reviewer settles it the way Claude Code and Codex Auto do:
    sees up to five earlier decisions in the thread on the same program or tool.
    If you already allowed the very same request in this thread, it is allowed
    again without asking the model. The instructions that tell the model when
-   to allow, deny or ask are editable in settings.
+   to allow, deny or ask are editable in the Advanced settings section.
    The reviewer thread stays warm for the next request from the same thread
    (replaced every 20 requests or when you change the model), so after the
    first review a decision takes about 3–5 s instead of 8–16 s.
@@ -57,8 +57,8 @@ Plan approvals and questions always stay with you.
 | Thread's permission mode | Reviewer |
 | --- | --- |
 | Full access | Never: nothing asks |
-| A provider's own Auto | Off; opt in to review what that Auto still escalates |
-| Accept edits | The thread's switch, then a per-provider override, then the default (on for providers without their own Auto) |
+| A provider's own Auto | The provider decides first; turn on "Over its Auto" for that provider to let the reviewer settle what it escalates |
+| Ask, Accept edits | The thread's switch, else the provider's switch (on by default for providers without their own Auto) |
 
 In a thread you see:
 
@@ -95,17 +95,19 @@ threshold.
 
 ## Settings
 
-| Setting | Default |
-| --- | --- |
-| Review by default | Providers without their own Auto |
-| Also review what a provider's own Auto escalates | Off |
-| Per-provider overrides | none (`providerId=on|off` per line) |
-| Always allow | `git status`, `git diff`, `git log`, `ls`, `mcp(bb-bridge/*)` |
-| Deny unless I ask | `sudo`, `git push --force`, `git push -f` |
-| Always deny | `rm -rf /` |
-| Reviewer (own section) | A separate model: Claude Code · Haiku 5.5 · Low; or the thread's own model; or rules only |
-| Reviewer instructions | The Claude Code / Codex Auto policy; edit it, or clear it to restore the default |
-| Reviewer timeout | 60 s |
+The settings screen has four sections (the plugin declares no plain BB
+settings fields; everything is kept in plugin storage, the pre-screen key in a
+0600 file):
+
+| Section | What it sets | Default |
+| --- | --- | --- |
+| Where it reviews | Per provider: a switch for Ask and Accept edits, and for providers with their own Auto a switch "Over its Auto" | On for providers without their own Auto; off over every Auto |
+| Who reviews | A separate model (BB's provider and model picker), the thread's own model, or rules only; plus the instant pre-screen (service, model, key, threshold) | Claude Code · Haiku 5.5 · Low; pre-screen off |
+| Rules | One list: each rule is Always allow, Only when I ask, or Always deny; a box to try a command against them | allow `git status`, `git diff`, `git log`, `ls`, `mcp(bb-bridge/*)`; only when asked `sudo`, `git push --force`, `git push -f`; deny `rm -rf /` |
+| Advanced | Reviewer instructions (with reset to default) and the timeout | The Claude Code / Codex Auto policy; 60 s |
+
+Upgrading from 0.1.1 or earlier: the old plain settings fields are not read any more;
+re-enter changed values here (the pre-screen key is kept).
 
 ## Development
 

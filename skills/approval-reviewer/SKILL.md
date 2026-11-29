@@ -15,11 +15,11 @@ the user.
 ## When it is active
 
 - Full access: never (nothing asks).
-- A provider's own Auto (Antigravity, Claude Code, Codex): the provider decides;
-  the reviewer only handles what that Auto escalates if the user turned on
-  "Also review what a provider's own Auto escalates".
-- Otherwise, in order: the thread's switch, a per-provider override, then the
-  default. The default reviews providers that have no Auto of their own.
+- A provider's own Auto (Antigravity, Claude Code, Codex): the provider decides
+  first; the reviewer handles what that Auto escalates only if "Over its Auto"
+  is on for that provider (settings, "Where it reviews").
+- Ask and Accept edits: the thread's switch, else the provider's switch. By
+  default providers with no Auto of their own are reviewed and the rest not.
 
 ## Commands
 
@@ -28,13 +28,16 @@ bb approval-reviewer status [--thread <id>] [--json]   # active?, why, recent de
 bb approval-reviewer on|off|default [--thread <id>]    # per-thread switch
 bb approval-reviewer check "<command>"                 # which rule decides a command
 bb approval-reviewer reviewer [<provider>/<model> [<reasoning>] | same-as-thread | rules-only]
+bb approval-reviewer providers [<provider> manual|auto on|off | <provider> default]
+                                                       # where each provider is reviewed
+bb approval-reviewer pre-screen [off|<service> [<model>|default]] [--below 0.05]
 ```
 
 Without `--thread` the current thread (`BB_THREAD_ID`) is used.
 
 ## How it decides
 
-1. Rules from the plugin settings: "Always deny" (never allowed), then "Deny
+1. Rules from the plugin settings (Rules section): "Always deny" (never allowed), then "Deny
    unless I ask" (denied unless one of the user's own messages names the
    action, e.g. "run it with sudo"; then the model checks the request), then
    "Always allow". Rules are
@@ -56,7 +59,7 @@ Without `--thread` the current thread (`BB_THREAD_ID`) is used.
    same program or tool. Agent messages and tool output are never included.
    A request the user already allowed verbatim in this thread is allowed
    again without the model ("by precedent"). The policy part of the prompt is
-   the "Reviewer instructions" setting.
+   the "Reviewer instructions" field in the Advanced section.
    The reviewer runs in a warm hidden thread per reviewed thread, reused for
    up to 20 requests. An optional decision-model pre-screen (OpenRouter's
    decisions API, or Jev, Perplexity Decider, SubQ Snap or a custom

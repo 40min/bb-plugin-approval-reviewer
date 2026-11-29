@@ -15,7 +15,7 @@ It covers commands, file writes, tool and MCP calls, and permission grants. Plan
 
 - **Full access:** never, because nothing asks.
 - **A provider's own Auto** (Antigravity, Claude Code, Codex): off by default, so the provider decides. You can opt in to review what that Auto still escalates.
-- **Accept edits:** decided by the thread's switch, then a per-provider setting, then the default. The default is on for providers without an Auto mode of their own.
+- **Ask and Accept edits:** decided by the thread's switch, else the provider's switch, which is on by default for providers without an Auto mode of their own.
 
 A row under the thread header shows what the reviewer is checking, and why it left a waiting approval to you. The **Reviewer** segment above the composer shows who reviews and every decision with its reason. You can switch it per thread there. `bb approval-reviewer status`, `on`, `off`, `default` and `check "<command>"` do the same from a terminal, for you or an agent.
 

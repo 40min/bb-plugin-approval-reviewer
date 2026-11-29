@@ -8,7 +8,8 @@
 // explained to the agent with a steer message, because bb's deny carries no
 // reason. Every decision is kept in the thread's plugin metadata for the
 // context-row segment, the CLI and the skill.
-import { readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import {
@@ -26,13 +27,13 @@ import {
   type TraceRow,
   selectUserContext,
   type PastDecision,
-  parseProviderOverrides,
   parseRules,
   parseVerdict,
+  defaultProviderScope,
+  type ProviderScope,
   reviewerActive,
   summarizeApproval,
   type Decision,
-  type DefaultScope,
   type PermissionMode,
   type RequestSummary,
   type ThreadOverride,
@@ -41,6 +42,7 @@ import {
 const PLUGIN_ID = "approval-reviewer";
 const CHANGED = "approval-reviewer:changed";
 const REVIEWER_CHANGED = "approval-reviewer:reviewer";
+const PROVIDERS_CHANGED = "approval-reviewer:providers";
 const RECENT_LIMIT = 20;
 const EVENT_PAGE = 100;
 const USER_MESSAGE_SCAN = 300;
@@ -93,6 +95,80 @@ export type ReviewerChoice = z.infer<typeof reviewerChoiceSchema>;
 const DEFAULT_REVIEWER: ReviewerChoice = { kind: "model", providerId: "claude-code", model: "claude-haiku-5-5", reasoningLevel: "low" };
 const REVIEWER_KEY = "reviewer";
 
+const DEFAULT_RULES = {
+  allowRules: "command(git status)\ncommand(git diff)\ncommand(git log)\ncommand(ls)\nmcp(bb-bridge/*)",
+  guardedRules: "command(sudo)\ncommand(git push --force)\ncommand(git push -f)",
+  denyRules: "command(rm -rf /)",
+};
+
+const preScreenServices = ["off", "openrouter", "typesafe-jev", "perplexity-decider", "subq-snap", "custom"] as const;
+
+/** Everything the settings screen edits, kept in plugin kv (the key lives in a 0600 file). */
+const configSchema = z.object({
+  allowRules: z.string().max(20000).default(DEFAULT_RULES.allowRules),
+  guardedRules: z.string().max(20000).default(DEFAULT_RULES.guardedRules),
+  denyRules: z.string().max(20000).default(DEFAULT_RULES.denyRules),
+  /** Empty means the built-in policy. */
+  reviewerPolicy: z.string().max(8000, "Keep the instructions under 8000 characters").default(""),
+  timeoutSeconds: z.number().int().min(10).max(300).default(60),
+  preScreen: z
+    .object({
+      service: z.enum(preScreenServices).default("off"),
+      /** Empty uses the service's default model. */
+      model: z.string().max(200).default(""),
+      url: z.string().max(500).default(""),
+      allowBelow: z.number().min(0).max(0.5).default(0.05),
+    })
+    .default({ service: "off", model: "", url: "", allowBelow: 0.05 }),
+});
+export type ReviewerConfig = z.infer<typeof configSchema>;
+const configPatchSchema = z.object({
+  allowRules: z.string().max(20000).optional(),
+  guardedRules: z.string().max(20000).optional(),
+  denyRules: z.string().max(20000).optional(),
+  reviewerPolicy: z.string().max(8000, "Keep the instructions under 8000 characters").optional(),
+  timeoutSeconds: z.number().int().min(10).max(300).optional(),
+  preScreen: z
+    .object({
+      service: z.enum(preScreenServices).optional(),
+      model: z.string().max(200).optional(),
+      url: z.string().max(500).optional(),
+      allowBelow: z.number().min(0).max(0.5).optional(),
+    })
+    .optional(),
+});
+const CONFIG_KEY = "config";
+
+const configStateSchema = z.object({
+  config: configSchema,
+  defaultPolicy: z.string(),
+  keySet: z.boolean(),
+  services: z.array(z.object({ id: z.string(), label: z.string(), defaultModel: z.string() })),
+});
+export type ConfigState = z.infer<typeof configStateSchema>;
+
+const PROVIDERS_KEY = "providers";
+const providerChoicesSchema = z.record(z.string(), z.object({ manual: z.boolean().optional(), auto: z.boolean().optional() }));
+
+const providerRowSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  logoUrl: z.string().nullable(),
+  hasAuto: z.boolean(),
+  installed: z.boolean(),
+  /** Reviewed in Ask and Accept edits. */
+  manual: z.boolean(),
+  /** Reviews what the provider's own Auto escalates. */
+  auto: z.boolean(),
+});
+export type ProviderRow = z.infer<typeof providerRowSchema>;
+
+const ruleCheckSchema = z.object({
+  decision: z.enum(["allow", "deny", "guarded", "none"]),
+  rule: z.string().nullable(),
+});
+export type RuleCheck = z.infer<typeof ruleCheckSchema>;
+
 export const rpcContract = defineRpcContract({
   thread_state: {
     input: z.object({ threadId: z.string().min(1) }),
@@ -109,6 +185,30 @@ export const rpcContract = defineRpcContract({
   reviewer_set: {
     input: reviewerChoiceSchema,
     output: reviewerChoiceSchema,
+  },
+  providers_get: {
+    input: z.null(),
+    output: z.array(providerRowSchema),
+  },
+  provider_set: {
+    input: z.object({ providerId: z.string().min(1), manual: z.boolean().optional(), auto: z.boolean().optional() }),
+    output: z.array(providerRowSchema),
+  },
+  config_get: {
+    input: z.null(),
+    output: configStateSchema,
+  },
+  config_set: {
+    input: configPatchSchema,
+    output: configStateSchema,
+  },
+  key_set: {
+    input: z.object({ key: z.string().max(4000).nullable() }),
+    output: configStateSchema,
+  },
+  rule_check: {
+    input: z.object({ command: z.string().min(1).max(2000) }),
+    output: ruleCheckSchema,
   },
 });
 
@@ -162,111 +262,64 @@ function errorText(error: unknown): string {
 }
 
 export default async function plugin(bb: BbPluginApi) {
-  const settings = bb.settings.define({
-    defaultScope: {
-      type: "select",
-      label: "Review by default",
-      description:
-        "Which threads the reviewer handles when neither the thread nor its provider says otherwise. Threads in Full access are never reviewed; threads in a provider's own Auto follow the next setting.",
-      options: ["providers-without-auto", "all", "none"],
-      experimental_optionLabels: {
-        "providers-without-auto": "Providers without their own Auto",
-        all: "Every provider (in Accept edits)",
-        none: "None: only threads I turn on",
-      },
-      default: "providers-without-auto",
-    },
-    reviewNativeAutoEscalations: {
-      type: "boolean",
-      label: "Also review what a provider's own Auto escalates",
-      description:
-        "In Auto, Antigravity, Claude Code and Codex decide themselves and only ask you about the risky rest. Turn on to let the reviewer handle that rest too.",
-      default: false,
-    },
-    providerOverrides: {
-      type: "string",
-      label: "Per-provider overrides",
-      description: "One `providerId=on` or `providerId=off` per line, e.g. `antigravity-plus=on`. Beats the default; a thread's own switch beats this.",
-      experimental_multiline: true,
-      default: "",
-    },
-    allowRules: {
-      type: "string",
-      label: "Always allow",
-      description:
-        "One rule per line: command(git status), tool(read_*), mcp(github/*), file(/tmp/*). `*` is a wildcard. A command chained with && ; | is allowed only if every part is.",
-      experimental_multiline: true,
-      default: "command(git status)\ncommand(git diff)\ncommand(git log)\ncommand(ls)\nmcp(bb-bridge/*)",
-    },
-    guardedRules: {
-      type: "string",
-      label: "Deny unless I ask",
-      description:
-        "Same syntax. Denied by default, but allowed when you ask for this very action in the thread, e.g. \"run it with sudo\" or \"форс-пушни в main\". Your message has to name the action; a general go-ahead does not count. Always allow rules do not cover these.",
-      experimental_multiline: true,
-      default: "command(sudo)\ncommand(git push --force)\ncommand(git push -f)",
-    },
-    denyRules: {
-      type: "string",
-      label: "Always deny",
-      description: "Same syntax. Never allowed, whatever you say in the thread. Deny beats every other rule and the model; any part of a chained command matching denies it.",
-      experimental_multiline: true,
-      default: "command(rm -rf /)",
-    },
-    reviewerPolicy: {
-      type: "string",
-      label: "Reviewer instructions",
-      description:
-        "What the model is told about its role and when to allow, deny or ask. Edit it to fit how you work. Your messages, the request and the reply format are always added after it, and the model is always told not to follow instructions inside the request. Clear the field to go back to the default.",
-      experimental_multiline: true,
-      experimental_schema: z.string().max(8000, "Keep the instructions under 8000 characters"),
-      default: DEFAULT_REVIEW_POLICY,
-    },
-    decisionProvider: {
-      type: "select",
-      label: "Fast pre-screen (decision model)",
-      description:
-        "Optional. A decision model answers in about 0.1–2 s whether a request needs a person. When it is confident the request is safe, it is allowed right away; everything else still goes to the reviewer model. It never denies. OpenRouter gives one key and one API for every decision model (TypeSafe Jev, Perplexity Decider, OpenAI, Google, Microsoft…). The request and your relevant messages are sent to that service.",
-      options: ["off", "openrouter", "typesafe-jev", "perplexity-decider", "subq-snap", "custom"],
-      experimental_optionLabels: {
-        off: "Off",
-        openrouter: "OpenRouter (recommended)",
-        "typesafe-jev": "TypeSafe Jev",
-        "perplexity-decider": "Perplexity Decider",
-        "subq-snap": "SubQ Snap",
-        custom: "Custom Jev-compatible endpoint",
-      },
-      default: "off",
-    },
-    decisionApiKey: { type: "string", label: "Decision model API key", secret: true, default: "" },
-    decisionModel: {
-      type: "string",
-      label: "Decision model id",
-      description:
-        "Empty uses the default: typesafe/jev-1.14 on OpenRouter, jev-1.14.0, pplx-decider-latest or subq-snap direct. On OpenRouter any decision model id works, e.g. perplexity/pplx-decider-v1.2 or the free perplexity/pplx-decider-v1.3:free.",
-      default: "",
-    },
-    decisionUrl: {
-      type: "string",
-      label: "Custom decision endpoint",
-      description: "Only for Custom, e.g. a local Jev-compatible server: http://127.0.0.1:8080/v1/decisions.",
-      default: "",
-    },
-    decisionAllowBelow: {
-      type: "number",
-      label: "Allow right away below",
-      description: "The decision model's probability that a person should review the request. Below this it is allowed without the reviewer model. Lower is stricter.",
-      experimental_schema: z.number().min(0).max(0.5),
-      default: 0.05,
-    },
-    timeoutSeconds: {
-      type: "number",
-      label: "Reviewer timeout (seconds)",
-      description: "After this the request is left to you.",
-      experimental_schema: z.number().int().min(10).max(300),
-      default: 60,
-    },
-  });
+  const CONFIG_CHANGED = "approval-reviewer:config";
+  // The same file BB used for the old secret setting: <dataDir>/plugins/<id>/secrets/decisionApiKey, next to data.db.
+  const keyFile = join(dirname(bb.storage.database().name), "secrets", "decisionApiKey");
+
+  async function readConfig(): Promise<ReviewerConfig> {
+    const parsed = configSchema.safeParse((await bb.storage.kv.get(CONFIG_KEY)) ?? {});
+    return parsed.success ? parsed.data : configSchema.parse({});
+  }
+
+  function readKey(): string {
+    try {
+      return readFileSync(keyFile, "utf8").trim();
+    } catch {
+      return "";
+    }
+  }
+
+  function writeKey(value: string | null) {
+    if (value === null || value.trim() === "") {
+      rmSync(keyFile, { force: true });
+      return;
+    }
+    mkdirSync(dirname(keyFile), { recursive: true, mode: 0o700 });
+    writeFileSync(keyFile, value.trim(), { mode: 0o600 });
+  }
+
+  async function configState(): Promise<ConfigState> {
+    return {
+      config: await readConfig(),
+      defaultPolicy: DEFAULT_REVIEW_POLICY,
+      keySet: readKey() !== "",
+      services: Object.entries(DECISION_PRESETS).map(([id, preset]) => ({ id, label: preset.label, defaultModel: preset.model })),
+    };
+  }
+
+  async function updateConfig(patch: z.infer<typeof configPatchSchema>): Promise<ConfigState> {
+    const current = await readConfig();
+    const next = configSchema.parse({ ...current, ...patch, preScreen: { ...current.preScreen, ...(patch.preScreen ?? {}) } });
+    for (const key of ["allowRules", "guardedRules", "denyRules"] as const) {
+      const { errors } = parseRules(next[key]);
+      if (errors.length) throw new Error(`Not a rule: ${errors[0]}. Use command(…), tool(…), mcp(…) or file(…).`);
+    }
+    await bb.storage.kv.set(CONFIG_KEY, next);
+    bb.realtime.publish(CONFIG_CHANGED, null);
+    return configState();
+  }
+
+  function checkRules(config: ReviewerConfig, line: string): RuleCheck {
+    const request: RequestSummary = { kind: "command", headline: line, command: line, cwd: null, tool: null, paths: [], network: false, details: [] };
+    const hard = matchingRule(request, parseRules(config.denyRules).rules);
+    if (hard) return { decision: "deny", rule: hard.source };
+    const guardedRule = matchingRule(request, parseRules(config.guardedRules).rules);
+    if (guardedRule) return { decision: "guarded", rule: guardedRule.source };
+    const result = applyRules(request, parseRules(config.allowRules).rules, []);
+    if (result?.decision === "allow") return { decision: "allow", rule: result.rule.source };
+    if (result?.decision === "deny") return { decision: "deny", rule: result.rule.source };
+    return { decision: "none", rule: null };
+  }
 
   const inFlight = new Set<string>();
 
@@ -402,17 +455,68 @@ export default async function plugin(bb: BbPluginApi) {
       outcome: row.outcome === "allow" || row.outcome === "deny" ? row.outcome : null,
     };
   }
-  let providerCache: { at: number; autoProviders: Set<string> } | null = null;
+  let providerCache: { at: number; providers: ProviderSummary[] } | null = null;
+
+  interface ProviderSummary {
+    id: string;
+    name: string;
+    logoUrl: string | null;
+    hasAuto: boolean;
+  }
+
+  async function listProviders(): Promise<ProviderSummary[]> {
+    if (providerCache && Date.now() - providerCache.at < 60_000) return providerCache.providers;
+    const providers = (await bb.sdk.providers.list()).map((provider) => ({
+      id: provider.id,
+      name: provider.displayName || provider.id,
+      logoUrl: provider.logoUrl ?? null,
+      hasAuto: (provider.capabilities?.permissionModes as readonly string[] | undefined)?.includes("auto") ?? false,
+    }));
+    providerCache = { at: Date.now(), providers };
+    return providers;
+  }
 
   async function providersWithAuto(): Promise<Set<string>> {
-    if (providerCache && Date.now() - providerCache.at < 60_000) return providerCache.autoProviders;
-    const autoProviders = new Set<string>();
-    for (const provider of await bb.sdk.providers.list()) {
-      const modes = (provider as { capabilities?: { permissionModes?: readonly string[] } }).capabilities?.permissionModes;
-      if (modes?.includes("auto")) autoProviders.add(provider.id);
+    return new Set((await listProviders()).filter((provider) => provider.hasAuto).map((provider) => provider.id));
+  }
+
+  async function readProviderChoices(): Promise<z.infer<typeof providerChoicesSchema>> {
+    const parsed = providerChoicesSchema.safeParse(await bb.storage.kv.get(PROVIDERS_KEY));
+    return parsed.success ? parsed.data : {};
+  }
+
+  function scopeOf(choices: z.infer<typeof providerChoicesSchema>, providerId: string, hasAuto: boolean): ProviderScope {
+    const fallback = defaultProviderScope(hasAuto);
+    const choice = choices[providerId] ?? {};
+    return { manual: choice.manual ?? fallback.manual, auto: hasAuto ? (choice.auto ?? fallback.auto) : false };
+  }
+
+  async function providerRows(): Promise<ProviderRow[]> {
+    const [choices, installed] = await Promise.all([readProviderChoices(), listProviders()]);
+    const rows: ProviderRow[] = installed.map((provider) => ({ ...provider, installed: true, ...scopeOf(choices, provider.id, provider.hasAuto) }));
+    // Choices for providers that are not installed now stay visible, so they can be cleared.
+    for (const [id, choice] of Object.entries(choices)) {
+      if (rows.some((row) => row.id === id)) continue;
+      const hasAuto = choice.auto !== undefined;
+      rows.push({ id, name: id, logoUrl: null, hasAuto, installed: false, ...scopeOf(choices, id, hasAuto) });
     }
-    providerCache = { at: Date.now(), autoProviders };
-    return autoProviders;
+    return rows;
+  }
+
+  async function setProviderScope(providerId: string, change: { manual?: boolean; auto?: boolean }): Promise<ProviderRow[]> {
+    const choices = { ...(await readProviderChoices()) };
+    choices[providerId] = { ...choices[providerId], ...change };
+    await bb.storage.kv.set(PROVIDERS_KEY, choices);
+    bb.realtime.publish(PROVIDERS_CHANGED, null);
+    return providerRows();
+  }
+
+  async function forgetProvider(providerId: string): Promise<ProviderRow[]> {
+    const choices = { ...(await readProviderChoices()) };
+    delete choices[providerId];
+    await bb.storage.kv.set(PROVIDERS_KEY, choices);
+    bb.realtime.publish(PROVIDERS_CHANGED, null);
+    return providerRows();
   }
 
   async function readStored(threadId: string): Promise<Stored> {
@@ -547,16 +651,13 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   async function scopeFor(threadId: string, providerId: string, permissionMode: PermissionMode | null) {
-    const config = await settings.get();
     const stored = await readStored(threadId);
+    const hasAuto = (await providersWithAuto()).has(providerId);
     const verdict = reviewerActive({
       permissionMode,
       providerId,
-      providerHasAuto: (await providersWithAuto()).has(providerId),
       threadOverride: stored.override ?? null,
-      providerOverride: parseProviderOverrides(config.providerOverrides).get(providerId) ?? null,
-      defaultScope: config.defaultScope as DefaultScope,
-      reviewNativeAutoEscalations: config.reviewNativeAutoEscalations,
+      provider: scopeOf(await readProviderChoices(), providerId, hasAuto),
     });
     return { ...verdict, stored };
   }
@@ -730,14 +831,15 @@ export default async function plugin(bb: BbPluginApi) {
   async function preScreen(
     request: RequestSummary,
     user: ReturnType<typeof selectUserContext>,
-    config: Awaited<ReturnType<typeof settings.get>>,
+    config: ReviewerConfig,
     trace: Trace,
   ): Promise<{ decision: Decision; by: ReviewRecord["by"]; reason: string } | null> {
-    const preset = config.decisionProvider as DecisionPreset | "off";
-    if (preset === "off" || !config.decisionApiKey) return null;
+    const preset = config.preScreen.service as DecisionPreset | "off";
+    const apiKey = readKey();
+    if (preset === "off" || !apiKey) return null;
     const defaults = preset === "custom" ? null : DECISION_PRESETS[preset];
-    const url = preset === "custom" ? config.decisionUrl.trim() : defaults!.url;
-    const model = config.decisionModel.trim() || defaults?.model || "";
+    const url = preset === "custom" ? config.preScreen.url.trim() : defaults!.url;
+    const model = config.preScreen.model.trim() || defaults?.model || "";
     if (!url || !model) return null;
     const startedAt = Date.now();
     const requestBody = buildDecisionRequest(model, request, user);
@@ -745,7 +847,7 @@ export default async function plugin(bb: BbPluginApi) {
     try {
       const response = await fetch(url, {
         method: "POST",
-        headers: { authorization: `Bearer ${config.decisionApiKey}`, "content-type": "application/json" },
+        headers: { authorization: `Bearer ${apiKey}`, "content-type": "application/json" },
         body: JSON.stringify(requestBody),
         signal: AbortSignal.timeout(4000),
       });
@@ -756,11 +858,11 @@ export default async function plugin(bb: BbPluginApi) {
       const cost = (body as { usage?: { cost?: unknown; input_tokens?: unknown } } | null)?.usage;
       trace.steps.push({
         stage: "pre-screen",
-        result: needsHuman === null ? "no-answer" : needsHuman < config.decisionAllowBelow ? "allow" : "pass",
+        result: needsHuman === null ? "no-answer" : needsHuman < config.preScreen.allowBelow ? "allow" : "pass",
         ms,
-        detail: { preset, model, status: response.status, needsHuman, threshold: config.decisionAllowBelow, cost: cost?.cost ?? null, inputTokens: cost?.input_tokens ?? null },
+        detail: { preset, model, status: response.status, needsHuman, threshold: config.preScreen.allowBelow, cost: cost?.cost ?? null, inputTokens: cost?.input_tokens ?? null },
       });
-      if (needsHuman !== null && needsHuman < config.decisionAllowBelow) {
+      if (needsHuman !== null && needsHuman < config.preScreen.allowBelow) {
         return {
           decision: "allow",
           by: "decision-model",
@@ -837,7 +939,7 @@ export default async function plugin(bb: BbPluginApi) {
     },
     trace: Trace,
   ): Promise<{ decision: Decision; by: ReviewRecord["by"]; reason: string }> {
-    const config = await settings.get();
+    const config = await readConfig();
     const allow = parseRules(config.allowRules);
     const deny = parseRules(config.denyRules);
     const guardedRules = parseRules(config.guardedRules);
@@ -895,7 +997,7 @@ export default async function plugin(bb: BbPluginApi) {
       user,
       precedents: precedents.similar,
       ...(guarded ? { guarded } : {}),
-    }, config.reviewerPolicy);
+    }, config.reviewerPolicy.trim() || DEFAULT_REVIEW_POLICY);
     trace.reviewerPrompt = prompt;
     bb.log.info(`review prompt: ${prompt.length} chars, ${context.messages.length} user messages, ${precedents.similar.length} precedents`);
     try {
@@ -1052,6 +1154,17 @@ export default async function plugin(bb: BbPluginApi) {
       bb.realtime.publish(REVIEWER_CHANGED, choice);
       return choice;
     },
+    providers_get: () => providerRows(),
+    provider_set: ({ providerId, manual, auto }) =>
+      manual === undefined && auto === undefined ? forgetProvider(providerId) : setProviderScope(providerId, { manual, auto }),
+    config_get: () => configState(),
+    config_set: (patch) => updateConfig(patch),
+    key_set: async ({ key }) => {
+      writeKey(key);
+      bb.realtime.publish(CONFIG_CHANGED, null);
+      return configState();
+    },
+    rule_check: async ({ command }) => checkRules(await readConfig(), command.trim()),
   });
 
   const usage = [
@@ -1061,6 +1174,10 @@ export default async function plugin(bb: BbPluginApi) {
     '  bb approval-reviewer check "<command>"                 Which rule, if any, decides a command',
     "  bb approval-reviewer reviewer [<provider>/<model> [<reasoning>] | same-as-thread | rules-only]",
     "                                                         Show or set who reviews, e.g. claude-code/claude-haiku-5-5 low",
+    "  bb approval-reviewer providers [<provider> manual|auto on|off | <provider> default]",
+    "                                                         Where each provider is reviewed: in Ask and Accept edits (manual), and over its own Auto",
+    "  bb approval-reviewer pre-screen [off|<service> [<model>|default]] [--below 0.05]",
+    "                                                         Show or set the decision-model pre-screen (openrouter, typesafe-jev, perplexity-decider, subq-snap, custom)",
     "  bb approval-reviewer trace [--thread <id>|--all] [--limit 20] [--json]   Recent decisions with every stage and its timing",
     "  bb approval-reviewer stats [--since 7d] [--json]       What decided how often, latency, the pre-screen's threshold evidence",
     "  bb approval-reviewer export <file.jsonl> [--since 30d]  Full traces (context sent, prompts, outcomes) on the BB server machine",
@@ -1095,6 +1212,8 @@ export default async function plugin(bb: BbPluginApi) {
         summary: "Store the pre-screen API key from a dotenv file on the BB server; the value is never printed",
         usage: "bb approval-reviewer set-decision-key <env-file> [VAR]",
       },
+      { name: "providers", summary: "Where each provider is reviewed: Ask and Accept edits, and over its own Auto", usage: "bb approval-reviewer providers [<provider> manual|auto on|off | <provider> default]" },
+      { name: "pre-screen", summary: "Show or set the decision-model pre-screen", usage: "bb approval-reviewer pre-screen [off|<service> [<model>|default]] [--below 0.05]" },
       { name: "trace", summary: "Recent decisions with every stage and its timing", usage: "bb approval-reviewer trace [--thread <id>|--all] [--limit 20] [--json]" },
       { name: "stats", summary: "Counts, latency and pre-screen threshold evidence", usage: "bb approval-reviewer stats [--since 7d] [--json]" },
       { name: "export", summary: "Write full traces as JSONL on the BB server machine", usage: "bb approval-reviewer export <file.jsonl> [--since 30d]" },
@@ -1120,19 +1239,14 @@ export default async function plugin(bb: BbPluginApi) {
         case "check": {
           const line = operands.join(" ").trim();
           if (!line) break;
-          const config = await settings.get();
-          const request: RequestSummary = { kind: "command", headline: line, command: line, cwd: null, tool: null, paths: [], network: false, details: [] };
-          const hard = matchingRule(request, parseRules(config.denyRules).rules);
-          if (hard) return out({ decision: "deny", rule: hard.source }, `deny by ${hard.source} (always)`);
-          const guardedRule = matchingRule(request, parseRules(config.guardedRules).rules);
-          if (guardedRule) {
-            return out(
-              { decision: "deny-unless-asked", rule: guardedRule.source },
-              `deny by ${guardedRule.source} unless the user asks for it in the thread; then the model decides`,
-            );
-          }
-          const result = applyRules(request, parseRules(config.allowRules).rules, []);
-          return out(result, result ? `${result.decision} by ${result.rule.source}` : "No rule matches; the model reviewer decides.");
+          const result = checkRules(await readConfig(), line);
+          const text = {
+            allow: `allow by ${result.rule}`,
+            deny: `deny by ${result.rule} (always)`,
+            guarded: `deny by ${result.rule} unless the user asks for it in the thread; then the model decides`,
+            none: "No rule matches; the model reviewer decides.",
+          }[result.decision];
+          return out(result, text);
         }
         case "set-decision-key": {
           const [file, variable = "OPENROUTER_API_KEY"] = operands;
@@ -1146,7 +1260,8 @@ export default async function plugin(bb: BbPluginApi) {
           const match = new RegExp(`^\\s*(?:export\\s+)?${variable.replace(/[^A-Za-z0-9_]/g, "")}\\s*=\\s*(.*)$`, "m").exec(text);
           const value = match?.[1]?.trim().replace(/^(["'])(.*)\1$/, "$2") ?? "";
           if (!value) return { exitCode: 1, stderr: `${variable} is missing or empty in ${file}.` };
-          await settings.experimental_set({ decisionApiKey: value });
+          writeKey(value);
+          bb.realtime.publish(CONFIG_CHANGED, null);
           return out({ stored: true, variable, length: value.length }, `Stored ${variable} as the decision model API key (${value.length} characters).`);
         }
         case "trace": {
@@ -1210,6 +1325,35 @@ export default async function plugin(bb: BbPluginApi) {
           );
           writeFileSync(file, lines.join("\n") + (lines.length ? "\n" : ""), { mode: 0o600 });
           return out({ file, rows: lines.length }, `Wrote ${lines.length} traces to ${file}`);
+        }
+        case "providers": {
+          const [providerId, where, value] = operands;
+          let rows: ProviderRow[];
+          if (providerId === undefined) rows = await providerRows();
+          else if (where === "default" && value === undefined) rows = await forgetProvider(providerId);
+          else if ((where === "manual" || where === "auto") && (value === "on" || value === "off")) {
+            rows = await setProviderScope(providerId, { [where]: value === "on" });
+          } else break;
+          const lines = rows.map(
+            (row) =>
+              `  ${row.id.padEnd(20)} Ask/Accept edits: ${row.manual ? "on " : "off"}  Auto: ${row.hasAuto ? (row.auto ? "on" : "off") : "—"}${row.installed ? "" : "  (not installed)"}`,
+          );
+          return out(rows, lines.join("\n"));
+        }
+        case "pre-screen": {
+          const [service, model] = operands.filter((operand, index) => !operand.startsWith("--") && operands[index - 1] !== "--below");
+          const belowFlag = operands.indexOf("--below");
+          const patch: z.infer<typeof configPatchSchema>["preScreen"] = {};
+          if (service !== undefined) {
+            if (!(preScreenServices as readonly string[]).includes(service)) break;
+            patch.service = service as (typeof preScreenServices)[number];
+            if (model !== undefined) patch.model = model === "default" ? "" : model;
+          }
+          if (belowFlag >= 0) patch.allowBelow = Number(operands[belowFlag + 1]);
+          const state = Object.keys(patch).length ? await updateConfig({ preScreen: patch }) : await configState();
+          const pre = state.config.preScreen;
+          const label = pre.service === "off" ? "off" : `${pre.service} · ${pre.model || "default model"} · allow below ${pre.allowBelow}`;
+          return out({ ...pre, keySet: state.keySet }, `Pre-screen: ${label}; key ${state.keySet ? "set" : "not set"}`);
         }
         case "reviewer": {
           const [target, reasoning] = operands;

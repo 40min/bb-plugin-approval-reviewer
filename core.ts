@@ -4,7 +4,6 @@
 
 export type Decision = "allow" | "deny" | "ask";
 export type PermissionMode = "accept-edits" | "auto" | "full";
-export type DefaultScope = "providers-without-auto" | "all" | "none";
 export type ThreadOverride = "on" | "off";
 
 /** What an approval is about, flattened from bb's approval subject. */
@@ -132,6 +131,13 @@ export interface Rule {
 const RULE_PATTERN = /^(command|tool|mcp|file)\((.*)\)$/;
 
 /** Parses one rule per line. `#` starts a comment; unparseable lines are reported, not dropped silently. */
+/** `git status` → `command(git status)`; a line that already names its kind stays as it is. */
+export function normalizeRule(text: string): string {
+  const line = text.trim();
+  if (line === "") return "";
+  return RULE_PATTERN.test(line) ? line : `command(${line})`;
+}
+
 export function parseRules(text: string): { rules: Rule[]; errors: string[] } {
   const rules: Rule[] = [];
   const errors: string[] = [];
@@ -329,54 +335,44 @@ export function parseVerdict(output: string): { decision: Decision; reason: stri
   return { decision: "ask", reason: "The reviewer gave no readable verdict." };
 }
 
-/** Parses `providerId=on|off` lines. */
-export function parseProviderOverrides(text: string): Map<string, ThreadOverride> {
-  const overrides = new Map<string, ThreadOverride>();
-  for (const raw of text.split(/\r?\n/)) {
-    const match = /^\s*([a-z0-9][a-z0-9._-]*)\s*=\s*(on|off)\s*$/i.exec(raw.replace(/#.*$/, ""));
-    if (match) overrides.set(match[1]!, match[2]!.toLowerCase() as ThreadOverride);
-  }
-  return overrides;
+/** Where the reviewer works for one provider. */
+export interface ProviderScope {
+  /** In Ask and Accept edits. */
+  manual: boolean;
+  /** In the provider's own Auto: settle what it would ask the user about. */
+  auto: boolean;
+}
+
+/** Without a choice of the user's: providers with no Auto of their own are reviewed; the rest decide in their Auto. */
+export function defaultProviderScope(providerHasAuto: boolean): ProviderScope {
+  return { manual: !providerHasAuto, auto: false };
 }
 
 export interface ScopeInput {
   permissionMode: PermissionMode | null;
   providerId: string;
-  providerHasAuto: boolean;
   threadOverride: ThreadOverride | null;
-  providerOverride: ThreadOverride | null;
-  defaultScope: DefaultScope;
-  reviewNativeAutoEscalations: boolean;
+  provider: ProviderScope;
 }
 
 /**
  * Whether the reviewer handles this thread's approvals now, and why.
- * Full access never asks. A provider's own Auto is respected unless the user
- * opted into reviewing what it escalates.
+ * Full access never asks. In a provider's own Auto, the provider decides
+ * first; the reviewer settles what it escalates only if turned on for it.
  */
 export function reviewerActive(input: ScopeInput): { active: boolean; why: string } {
   if (input.permissionMode === "full") return { active: false, why: "Full access approves everything" };
   if (input.permissionMode === "auto") {
-    return input.reviewNativeAutoEscalations
-      ? { active: true, why: "Reviews what the provider's Auto escalates" }
-      : { active: false, why: "The provider's own Auto decides" };
+    return input.provider.auto
+      ? { active: true, why: `Reviews what ${input.providerId}'s Auto escalates` }
+      : { active: false, why: `${input.providerId}'s own Auto decides` };
   }
   if (input.threadOverride) {
     return { active: input.threadOverride === "on", why: `Turned ${input.threadOverride} for this thread` };
   }
-  if (input.providerOverride) {
-    return { active: input.providerOverride === "on", why: `Turned ${input.providerOverride} for ${input.providerId}` };
-  }
-  switch (input.defaultScope) {
-    case "all":
-      return { active: true, why: "On for every provider" };
-    case "none":
-      return { active: false, why: "Off unless turned on" };
-    case "providers-without-auto":
-      return input.providerHasAuto
-        ? { active: false, why: `${input.providerId} has its own Auto: pick Auto to let it decide` }
-        : { active: true, why: `${input.providerId} has no Auto of its own` };
-  }
+  return input.provider.manual
+    ? { active: true, why: `On for ${input.providerId} in Ask and Accept edits` }
+    : { active: false, why: `Off for ${input.providerId} in Ask and Accept edits` };
 }
 
 // ---------------------------------------------------------------------------

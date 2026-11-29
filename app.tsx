@@ -1,49 +1,21 @@
 // Approval Reviewer frontend: a segment in the context row above a thread's
 // composer (a short summary and the per-thread switch), the Approvals tab in
 // the side panel (./panel) and the settings sections (./settings).
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   definePluginApp,
   experimental_useAppPanel,
-  useRealtime,
-  useRpc,
   type ExperimentalThreadContextSegmentInput,
   type ExperimentalThreadHeaderRowProps,
   type ExperimentalThreadContextSegmentProps,
 } from "@get-bb/plugin-sdk/app";
-import type { HistoryItem, ThreadReviewState, rpcContract } from "./server";
-import { APPROVALS_TAB, ApprovalsTab, ago, focusApproval, statusOf, useNow, useThreadHistory } from "./panel";
+import type { HistoryItem, ThreadReviewState } from "./server";
+import { APPROVALS_TAB, ApprovalsTab, ago, focusApproval, statusOf, useNow } from "./panel";
+import { useReviewState, useThreadHistory } from "@/lib/review-state";
 import { AdvancedSection, ParallelSection, ProvidersSection, ReviewerSection, RulesSection } from "./settings";
 import { Icon } from "@/components/ui/icon";
 import { cn } from "@/lib/utils";
-
-const CHANGED = "approval-reviewer:changed";
-
-function useReviewState(threadId: string) {
-  const rpc = useRpc<typeof rpcContract>();
-  const [state, setState] = useState<ThreadReviewState | null>(null);
-  const refetch = useCallback(() => {
-    rpc.call("thread_state", { threadId }).then(setState, () => setState(null));
-  }, [rpc, threadId]);
-  useEffect(refetch, [refetch]);
-  const waiting = state?.waitingOnYou != null || state?.reviewing != null;
-  useEffect(() => {
-    if (!waiting) return;
-    const timer = setInterval(refetch, 4000);
-    return () => clearInterval(timer);
-  }, [waiting, refetch]);
-  useRealtime(CHANGED, (payload) => {
-    if ((payload as { threadId?: unknown } | null)?.threadId === threadId) refetch();
-  });
-  const setMode = useCallback(
-    (mode: "on" | "off" | "default") => {
-      rpc.call("set_override", { threadId, mode }).then(setState, () => refetch());
-    },
-    [rpc, threadId, refetch],
-  );
-  return { state, setMode };
-}
 
 function useSegmentVisible({ threadId }: ExperimentalThreadContextSegmentInput): boolean {
   const { state } = useReviewState(threadId);
@@ -269,33 +241,41 @@ function Details({ threadId, isExpanded }: ExperimentalThreadContextSegmentProps
 
 /**
  * Under the thread header, visible even while bb's approval card replaces the
- * composer: what the reviewer is checking now, or why it left the waiting
- * approval to you.
+ * composer: what the reviewer is checking now, and why it left a waiting
+ * approval to you (kept until that approval is settled).
  */
 function HeaderRow({ threadId }: ExperimentalThreadHeaderRowProps) {
   const { state } = useReviewState(threadId);
-  if (state === null) return null;
-  if (state.reviewing) {
-    return (
-      <div className="flex min-w-0 items-center gap-2 border-b border-border px-4 py-1.5 text-xs text-muted-foreground">
-        <Icon name="SecurityCheck" fallback="Lock" className="size-3.5 shrink-0 animate-pulse" aria-hidden="true" />
-        <span className="shrink-0">Reviewer is checking</span>
-        <span className="truncate font-mono text-foreground">{state.reviewing.headline}</span>
-        <span className="shrink-0">· {state.reviewer}</span>
-      </div>
-    );
-  }
-  if (state.waitingOnYou) {
-    return (
-      <div className="flex min-w-0 items-start gap-2 border-b border-border px-4 py-1.5 text-xs text-muted-foreground">
-        <Icon name="FileQuestion" fallback="Lock" className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
-        <span className="min-w-0">
-          <span className="text-foreground">Reviewer left this approval to you:</span> {state.waitingOnYou.reason}
-        </span>
-      </div>
-    );
-  }
-  return null;
+  if (state === null || (!state.reviewing && !state.waitingOnYou)) return null;
+  // Both can hold at once: one request waits for you while the reviewer checks the next.
+  return (
+    <>
+      {state.reviewing ? <CheckingRow headline={state.reviewing.headline} reviewer={state.reviewer} /> : null}
+      {state.waitingOnYou ? <WaitingRow reason={state.waitingOnYou.reason} /> : null}
+    </>
+  );
+}
+
+function CheckingRow({ headline, reviewer }: { headline: string; reviewer: string }) {
+  return (
+    <div className="flex min-w-0 items-center gap-2 border-b border-border px-4 py-1.5 text-xs text-muted-foreground">
+      <Icon name="SecurityCheck" fallback="Lock" className="size-3.5 shrink-0 animate-pulse" aria-hidden="true" />
+      <span className="shrink-0">Reviewer is checking</span>
+      <span className="truncate font-mono text-foreground">{headline}</span>
+      <span className="shrink-0">· {reviewer}</span>
+    </div>
+  );
+}
+
+function WaitingRow({ reason }: { reason: string }) {
+  return (
+    <div className="flex min-w-0 items-start gap-2 border-b border-border px-4 py-1.5 text-xs text-muted-foreground">
+      <Icon name="FileQuestion" fallback="Lock" className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
+      <span className="min-w-0">
+        <span className="text-foreground">Reviewer left this approval to you:</span> {reason}
+      </span>
+    </div>
+  );
 }
 
 export default definePluginApp((app) => {

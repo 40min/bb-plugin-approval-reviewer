@@ -44,9 +44,12 @@ Without `--thread` the current thread (`BB_THREAD_ID`) is used.
    action, e.g. "run it with sudo"; then the model checks the request), then
    "Always allow". Rules are
    `command(<prefix>)`, `tool(<glob>)`, `mcp(<server>/<tool glob>)`,
-   `file(<path glob>)`. A chained command is allowed only if every part is
-   allowed and denied if any part is denied; commands that hide execution
-   (`$(...)`, backticks, `eval`) only match an exact rule.
+   `file(<path glob>)`. A chained command (`&&`, `||`, `;`, `|`, background
+   `&`, new line) is allowed only if every part is allowed and denied if any
+   part is denied, also behind a path, `VAR=value` or a wrapper (`env`,
+   `nohup`, `sudo`). Commands that hide execution (`$(...)`, backticks,
+   `eval`) or write a file (`>`, `--output`) only match an exact rule; `2>&1` and
+   `>/dev/null` do not count as writes.
 2. Otherwise a second model judges the request against the user's latest
    message. By default that is Claude Haiku through BB's Claude Code provider,
    run as a hidden, short-lived thread titled "Approval review" on the
@@ -59,8 +62,9 @@ Without `--thread` the current thread (`BB_THREAD_ID`) is used.
    деплой count)
    (about 6,000 characters in all), plus up to five earlier decisions on the
    same program or tool. Agent messages and tool output are never included.
-   A request the user already allowed verbatim in this thread is allowed
-   again without the model ("by precedent"). The policy part of the prompt is
+   A request the user already allowed verbatim in this thread (same directory;
+   for a tool, same arguments) is allowed again without the model ("by
+   precedent"), except a "deny unless I ask" action. The policy part of the prompt is
    the "Reviewer instructions" field in the Advanced section.
    Reviewer threads are hidden, owned by the reviewed thread (archived and
    deleted with it), reused for up to 20 requests, and closed after the idle

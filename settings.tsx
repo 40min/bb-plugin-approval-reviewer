@@ -584,7 +584,7 @@ const RULE_FIELDS: { key: RuleAction; label: string; tone: string; description: 
     key: "allowRules",
     label: "Always allow",
     tone: "bg-emerald-500",
-    description: "Runs without asking. A command chained with && ; | is allowed only if every part is.",
+    description: "Runs without asking. A command chained with && ; | & or a new line is allowed only if every part is; one that writes a file with > needs an exact rule.",
   },
   {
     key: "guardedRules",

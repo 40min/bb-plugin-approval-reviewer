@@ -14,9 +14,11 @@ reviewer settles it the way Claude Code and Codex Auto do:
    - **Always allow** (`git status`, `ls`, BB's own tools…): allowed without
      the model; never covers a "deny unless I ask" action.
 
-   A chained command runs only if every part is allowed; any denied part
-   denies it; commands that hide execution (`$(...)`, backticks, `eval`) need
-   an exact rule.
+   A chained command (`&&`, `||`, `;`, `|`, a background `&` or a new line)
+   runs only if every part is allowed; any denied part denies it, also behind
+   a path, `VAR=value` or a wrapper such as `env`, `nohup` or `sudo`. Commands
+   that hide execution (`$(...)`, backticks, `eval`) or write a file (`>`, `--output`)
+   need an exact rule (`2>&1` and `>/dev/null` are fine).
 2. **Model.** A second model judges the request against your latest message:
    routine reversible work is allowed, destructive or unrequested work is
    denied, unclear work is left to you. Pick the model in the plugin's
@@ -32,8 +34,10 @@ reviewer settles it the way Claude Code and Codex Auto do:
    English and Russian, about 6,000 characters at most. Agent text and command
    output are left out, so they cannot talk the reviewer into anything. It also
    sees up to five earlier decisions in the thread on the same program or tool.
-   If you already allowed the very same request in this thread, it is allowed
-   again without asking the model. The instructions that tell the model when
+   If you already allowed the very same request in this thread (same command
+   in the same directory, or the same tool with the same arguments), it is
+   allowed again without asking the model; a "deny unless I ask" action
+   always goes to the model. The instructions that tell the model when
    to allow, deny or ask are editable in the Advanced settings section.
    The reviewer thread stays warm for the next request from the same thread
    (replaced every 20 requests or when you change the model), so after the

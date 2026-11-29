@@ -52,6 +52,31 @@ const REVIEWED_IDS_LIMIT = 300;
 /** Questions one warm reviewer thread answers before it is replaced, to keep its context small. */
 const WARM_TURNS = 20;
 const FOLLOW_UP_PREFIX = "New request, independent of the earlier ones in this conversation. Judge it on its own.\n\n";
+/** How often a review checks whether you answered the card yourself. */
+const CANCEL_POLL_MS = 1000;
+/** How often, and for how long, a request left to you is checked so the header row goes when you answer it. */
+const ASK_POLL_MS = 2000;
+const ASK_WATCH_MS = 12 * 3_600_000;
+/** How long an interrupted reviewer thread may take to settle before it is closed instead. */
+const STOP_SETTLE_MS = 10_000;
+/** Unreadable checks in a row after which a watch stops (the thread was deleted, say). */
+const WATCH_UNKNOWN_LIMIT = 30;
+/** Interaction statuses of an approval that ended without a decision: the agent stopped or withdrew it. */
+const STOPPED = new Set(["interrupted", "cancelled", "expired"]);
+/** Turns read for a thread's permission mode and model in the header's frequent refresh. */
+const SETTINGS_SCAN = 10;
+/** How long one wait for a reviewer's answer lasts before the thread's status is checked again. */
+const ANSWER_WAIT_MS = 2000;
+/** Approvals one thread's history cache keeps at least. */
+const HISTORY_CACHE_ITEMS = 200;
+/** Threads whose approval history is kept in memory between polls. */
+const HISTORY_CACHE_THREADS = 50;
+/** The approval was settled (by you, usually) before the reviewer answered. */
+class Cancelled extends Error {
+  constructor() {
+    super("the approval was settled before the reviewer answered");
+  }
+}
 const NO_TOOLS = "\n\nAnswer from the information above only. Do not call any tools.";
 
 const recordSchema = z.object({
@@ -398,6 +423,103 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   const inFlight = new Set<string>();
+  /** Requests under review now, per thread; the newest is the thread's "Reviewing…". */
+  const activeReviews = new Map<string, Map<string, { headline: string; startedAt: number }>>();
+  /** Every running review's controller, so a plugin reload can stop them. */
+  const controllers = new Set<AbortController>();
+  let disposed = false;
+  bb.onDispose(() => {
+    disposed = true;
+    for (const controller of controllers) controller.abort();
+  });
+
+  function setActive(threadId: string, interactionId: string, value: { headline: string; startedAt: number } | null): boolean {
+    const forThread = activeReviews.get(threadId) ?? new Map();
+    const had = forThread.has(interactionId);
+    if (value) forThread.set(interactionId, value);
+    else forThread.delete(interactionId);
+    if (forThread.size) activeReviews.set(threadId, forThread);
+    else activeReviews.delete(threadId);
+    return had || value !== null;
+  }
+
+  function currentReviewing(threadId: string): { headline: string; startedAt: number } | null {
+    const active = [...(activeReviews.get(threadId)?.values() ?? [])];
+    return active.sort((left, right) => right.startedAt - left.startedAt)[0] ?? null;
+  }
+
+  /**
+   * Runs one change of a thread's metadata at a time. Parallel reviews of one
+   * thread read, change and write it; without this the later write drops the
+   * earlier one's decision.
+   */
+  const threadLocks = new Map<string, Promise<unknown>>();
+  function withThreadLock<T>(threadId: string, run: () => Promise<T>): Promise<T> {
+    const result = (threadLocks.get(threadId) ?? Promise.resolve()).then(run, run);
+    const tail = result.catch(() => {});
+    threadLocks.set(threadId, tail);
+    void tail.then(() => {
+      if (threadLocks.get(threadId) === tail) threadLocks.delete(threadId);
+    });
+    return result;
+  }
+
+  /** Writes the thread's "Reviewing…" from the reviews running now. */
+  function syncReviewing(threadId: string): Promise<void> {
+    return withThreadLock(threadId, () => writeStored(threadId, { reviewing: currentReviewing(threadId) }));
+  }
+
+  async function interactionStatus(threadId: string, interactionId: string): Promise<string | null> {
+    const interaction = await bb.sdk.threads.interactions.get({ threadId, interactionId }).catch(() => null);
+    return interaction?.status ?? null;
+  }
+
+  const watchers = new Set<() => void>();
+  bb.onDispose(() => {
+    for (const stop of [...watchers]) stop();
+  });
+
+  /**
+   * Calls `onSettled` once when the approval stops waiting: you answered it,
+   * the agent withdrew it, or bb expired it. bb has no event for that, so it
+   * polls. Returns a stop function; it also stops by itself after `maxMs`.
+   */
+  function watchSettled(threadId: string, interactionId: string, everyMs: number, onSettled: () => void, maxMs = 30 * 60_000): () => void {
+    let stopped = false;
+    let checking = false;
+    let unknown = 0;
+    const until = Date.now() + maxMs;
+    const stop = () => {
+      stopped = true;
+      clearInterval(timer);
+      watchers.delete(stop);
+    };
+    const timer = setInterval(() => {
+      if (checking || stopped) return;
+      if (Date.now() > until) return stop();
+      checking = true;
+      void interactionStatus(threadId, interactionId)
+        .then((status) => {
+          if (stopped) return;
+          // null: could not read it. Try again, but a thread that was deleted
+          // answers nothing for good, so give up after a while.
+          if (status === null) {
+            unknown += 1;
+            if (unknown >= WATCH_UNKNOWN_LIMIT) stop();
+            return;
+          }
+          unknown = 0;
+          if (status === "pending") return;
+          stop();
+          onSettled();
+        })
+        .finally(() => {
+          checking = false;
+        });
+    }, everyMs);
+    watchers.add(stop);
+    return stop;
+  }
 
   const TRACE_KEEP_DAYS = 90;
   const TRACE_KEEP_ROWS = 20000;
@@ -463,7 +585,8 @@ export default async function plugin(bb: BbPluginApi) {
       if (++insertsSincePrune >= 200) {
         insertsSincePrune = 0;
         db.prepare(`DELETE FROM traces WHERE at < ?`).run(Date.now() - TRACE_KEEP_DAYS * 86_400_000);
-        db.prepare(`DELETE FROM traces WHERE interaction_id NOT IN (SELECT interaction_id FROM traces ORDER BY at DESC LIMIT ?)`).run(TRACE_KEEP_ROWS);
+        // Rows older than the newest TRACE_KEEP_ROWS, found through the index on `at`.
+        db.prepare(`DELETE FROM traces WHERE at < (SELECT at FROM traces ORDER BY at DESC LIMIT 1 OFFSET ?)`).run(TRACE_KEEP_ROWS);
       }
     } catch (error) {
       bb.log.warn(`could not save trace: ${errorText(error)}`);
@@ -616,6 +739,10 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   interface TurnFacts {
+    /** How many turn requests were read; fewer than asked means the thread has no more. */
+    scanned: number;
+    /** Every turn the full scan would read is here: the thread had fewer, or this was the full scan. */
+    complete: boolean;
     permissionMode: PermissionMode | null;
     model: string | null;
     reasoningLevel: string | null;
@@ -632,24 +759,35 @@ export default async function plugin(bb: BbPluginApi) {
     const rows: Awaited<ReturnType<typeof bb.sdk.threads.events.list>> = [];
     let beforeSeq: string | undefined;
     while (rows.length < max) {
+      const size = Math.min(EVENT_PAGE, max - rows.length);
       const page = await bb.sdk.threads.events.list({
         threadId,
         types: [type],
         order: "desc",
-        limit: String(EVENT_PAGE),
+        limit: String(size),
         ...(beforeSeq ? { beforeSeq } : {}),
       });
       rows.push(...page);
-      if (page.length < EVENT_PAGE) break;
+      if (page.length < size) break;
       beforeSeq = String(page[page.length - 1]!.seq);
     }
     return rows.slice(0, max);
   }
 
+  /**
+   * The permission mode, model and reasoning level of the thread's newest
+   * turns, from a short read; the full scan only when those turns name no mode.
+   */
+  async function turnSettings(threadId: string): Promise<TurnFacts> {
+    const turn = await latestUserTurn(threadId, SETTINGS_SCAN);
+    if (turn.permissionMode !== null || turn.scanned < SETTINGS_SCAN) return turn;
+    return latestUserTurn(threadId);
+  }
+
   /** The thread's current permission mode, model and reasoning level, and the latest request the user typed. */
-  async function latestUserTurn(threadId: string): Promise<TurnFacts> {
+  async function latestUserTurn(threadId: string, scan = USER_MESSAGE_SCAN): Promise<TurnFacts> {
     try {
-      const rows = await listEventsNewestFirst(threadId, "client/turn/requested", USER_MESSAGE_SCAN);
+      const rows = await listEventsNewestFirst(threadId, "client/turn/requested", scan);
       const messages: string[] = [];
       let permissionMode: PermissionMode | null = null;
       let model: string | null = null;
@@ -672,10 +810,10 @@ export default async function plugin(bb: BbPluginApi) {
           .trim();
         if (text) messages.push(text);
       }
-      return { permissionMode, model, reasoningLevel, messages };
+      return { scanned: rows.length, complete: rows.length < scan || scan >= USER_MESSAGE_SCAN, permissionMode, model, reasoningLevel, messages };
     } catch (error) {
       bb.log.warn(`could not read ${threadId}'s turns: ${errorText(error)}`);
-      return { permissionMode: null, model: null, reasoningLevel: null, messages: [] };
+      return { scanned: 0, complete: false, permissionMode: null, model: null, reasoningLevel: null, messages: [] };
     }
   }
 
@@ -740,21 +878,27 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   async function threadState(threadId: string): Promise<ThreadReviewState> {
-    const found = await bb.sdk.threads.get({ threadId });
+    // This runs every few seconds while an approval waits, so the reads that
+    // do not depend on each other go out together. Only the permission mode
+    // and model are needed from the turns, and the newest turns carry them.
+    // A failed read fails the whole call, so the UI keeps what it shows
+    // instead of hiding the "left to you" row or inventing one.
+    const [found, turn, choice, pending] = await Promise.all([
+      bb.sdk.threads.get({ threadId }),
+      turnSettings(threadId),
+      readReviewerChoice(),
+      bb.sdk.threads.interactions.list({ threadId }),
+    ]);
     const providerId = found.providerId;
-    const turn = await latestUserTurn(threadId);
     const { permissionMode } = turn;
     const scope = await scopeFor(threadId, providerId, permissionMode);
-    const lastAsk = (scope.stored.recent ?? []).find((entry) => entry.decision === "ask");
-    let waitingOnYou: ThreadReviewState["waitingOnYou"] = null;
-    if (lastAsk) {
-      const interaction = await bb.sdk.threads.interactions
-        .get({ threadId, interactionId: lastAsk.interactionId })
-        .catch(() => null);
-      if (interaction?.status === "pending") waitingOnYou = { headline: lastAsk.headline, reason: lastAsk.reason };
-    }
+    // The newest request left to you that still waits; an older one stays
+    // shown after a newer one is settled.
+    const waitingIds = new Set(pending.filter((interaction) => interaction.status === "pending").map((interaction) => interaction.id));
+    const ask = (scope.stored.recent ?? []).find((entry) => entry.decision === "ask" && waitingIds.has(entry.interactionId));
+    const waitingOnYou: ThreadReviewState["waitingOnYou"] = ask ? { headline: ask.headline, reason: ask.reason } : null;
     return {
-      reviewer: describeReviewer(await readReviewerChoice(), turn, providerId),
+      reviewer: describeReviewer(choice, turn, providerId),
       waitingOnYou,
       active: scope.active,
       why: scope.why,
@@ -786,8 +930,16 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   /** Waits for a turn that finished after `afterSeq` and returns its last agent message. */
-  async function waitForAnswer(threadId: string, afterSeq: number, deadline: number, label: string): Promise<{ text: string; turnStartedAt: number | null }> {
+  async function waitForAnswer(
+    threadId: string,
+    afterSeq: number,
+    deadline: number,
+    label: string,
+    signal: AbortSignal,
+  ): Promise<{ text: string; turnStartedAt: number | null }> {
+    let waitCursor = afterSeq;
     for (;;) {
+      if (signal.aborted) throw new Cancelled();
       const rows = await bb.sdk.threads.events.list({
         threadId,
         types: ["turn/started", "item/completed", "turn/completed"],
@@ -795,7 +947,10 @@ export default async function plugin(bb: BbPluginApi) {
         limit: "100",
         afterSeq: String(afterSeq),
       });
-      const newestFirst = [...rows].reverse();
+      // Only a turn that started after our question counts: a turn stopped
+      // earlier can still report its end (and a partial answer) late.
+      const started = rows.find((row) => row.type === "turn/started");
+      const newestFirst = [...rows].reverse().filter((row) => started !== undefined && row.seq > started.seq);
       const completed = newestFirst.find((row) => row.type === "turn/completed");
       if (completed) {
         const message = newestFirst.find(
@@ -803,14 +958,24 @@ export default async function plugin(bb: BbPluginApi) {
         );
         const text = (message?.data as { item?: { text?: unknown } } | undefined)?.item?.text;
         if (typeof text === "string" && text.trim()) {
-          return { text, turnStartedAt: rows.find((row) => row.type === "turn/started")?.createdAt ?? null };
+          return { text, turnStartedAt: started?.createdAt ?? null };
         }
         throw new Error(`${label} reviewer finished without an answer`);
       }
       const current = await bb.sdk.threads.get({ threadId });
       if (current.status === "error") throw new Error(`${label} reviewer thread failed`);
       if (Date.now() > deadline) throw new Error(`${label} reviewer gave no answer in time`);
-      await new Promise((resolve) => setTimeout(resolve, 250));
+      // Sleep until the next turn ends (bb answers as soon as it does) rather
+      // than asking four times a second. A turn that ends is checked above on
+      // the next pass; a failed wait falls back to a short pause.
+      const waitMs = Math.max(250, Math.min(ANSWER_WAIT_MS, deadline - Date.now()));
+      const ended = await bb.sdk.threads.events
+        .wait({ threadId, type: "turn/completed", afterSeq: String(waitCursor), waitMs: String(waitMs), signal })
+        .catch(async () => {
+          if (!signal.aborted) await new Promise((resolve) => setTimeout(resolve, 250));
+          return null;
+        });
+      if (ended) waitCursor = ended.seq;
     }
   }
 
@@ -857,6 +1022,8 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   async function savePool() {
+    // A reloaded plugin owns the pool now; an old review winding down must not overwrite it.
+    if (disposed) return;
     await bb.storage.kv.set(
       REVIEWERS_KEY,
       pool.map(({ busy: _busy, ...rest }) => rest),
@@ -865,6 +1032,7 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   async function trackReviewing(threadId: string, on: boolean) {
+    if (disposed) return;
     const had = reviewingThreads.has(threadId);
     if (on === had) return;
     if (on) reviewingThreads.add(threadId);
@@ -897,8 +1065,8 @@ export default async function plugin(bb: BbPluginApi) {
 
   class QueueTimeout extends Error {}
 
-  /** Waits for a slot until `deadline`; returns its release. */
-  function acquireSlot(ownerId: string, deadline: number): Promise<() => void> {
+  /** Waits for a slot until `deadline` or until `signal` aborts; returns its release. */
+  function acquireSlot(ownerId: string, deadline: number, signal: AbortSignal): Promise<() => void> {
     let released = false;
     const release = () => {
       if (released) return;
@@ -910,35 +1078,74 @@ export default async function plugin(bb: BbPluginApi) {
       pump();
     };
     return new Promise((resolve, reject) => {
-      const waiter: Waiter = {
-        ownerId,
-        grant: () => {
-          clearTimeout(timer);
-          take(ownerId);
-          resolve(release);
-        },
-      };
-      const timer = setTimeout(() => {
+      if (signal.aborted) {
+        reject(new Cancelled());
+        return;
+      }
+      const leave = (error: Error) => {
+        clearTimeout(timer);
+        signal.removeEventListener("abort", onAbort);
         const index = waiters.indexOf(waiter);
         if (index < 0) return;
         waiters.splice(index, 1);
         publishPool();
-        reject(new QueueTimeout("no free reviewer in time"));
-      }, Math.max(0, deadline - Date.now()));
+        reject(error);
+      };
+      const onAbort = () => leave(new Cancelled());
+      const waiter: Waiter = {
+        ownerId,
+        grant: () => {
+          clearTimeout(timer);
+          signal.removeEventListener("abort", onAbort);
+          take(ownerId);
+          resolve(release);
+        },
+      };
+      const timer = setTimeout(() => leave(new QueueTimeout("no free reviewer in time")), Math.max(0, deadline - Date.now()));
+      signal.addEventListener("abort", onAbort, { once: true });
       waiters.push(waiter);
       pump();
     });
   }
 
   async function dropReviewer(entry: PooledReviewer) {
+    // After a reload the new plugin owns the pool and its threads.
+    if (disposed) return;
     const index = pool.indexOf(entry);
     if (index >= 0) pool.splice(index, 1);
     await savePool();
     await disposeReviewer(entry.threadId);
   }
 
+  /**
+   * Stops a reviewer's answer you no longer need (you settled the approval
+   * yourself) and keeps its thread for the next request. waitForAnswer only
+   * reads turns that start after a question, so the stopped turn's late end
+   * is not taken for the next answer. A thread that does not settle is closed.
+   */
+  async function interruptReviewer(entry: PooledReviewer) {
+    try {
+      await bb.sdk.threads.stop({ threadId: entry.threadId });
+      const until = Date.now() + STOP_SETTLE_MS;
+      for (;;) {
+        const { status } = await bb.sdk.threads.get({ threadId: entry.threadId });
+        if (status === "error") throw new Error("reviewer thread failed after the stop");
+        if (status === "idle") break;
+        if (Date.now() > until) throw new Error("reviewer thread did not stop in time");
+        await new Promise((resolve) => setTimeout(resolve, 250));
+      }
+      entry.turns += 1;
+      entry.lastUsedAt = Date.now();
+      await savePool();
+    } catch (error) {
+      bb.log.warn(`could not keep the interrupted reviewer ${entry.threadId}, closing it: ${errorText(error)}`);
+      await dropReviewer(entry);
+    }
+  }
+
   /** Closes idle reviewers that are spent, on an old model, over the per-thread limit, or idle too long. */
   async function trim(ownerId: string | null, currentTarget: string | null = null) {
+    if (disposed) return;
     const now = Date.now();
     const idleMs = limits.idleMinutes * 60_000;
     const owners = ownerId ? [ownerId] : [...new Set(pool.map((entry) => entry.ownerId))];
@@ -953,6 +1160,8 @@ export default async function plugin(bb: BbPluginApi) {
           (currentTarget !== null && entry.target !== currentTarget) ||
           now - entry.lastUsedAt >= idleMs ||
           kept >= limits.perThread;
+        // A review may have taken it while an earlier one was being closed.
+        if (entry.busy || !pool.includes(entry)) continue;
         if (stale) await dropReviewer(entry);
         else kept += 1;
       }
@@ -973,14 +1182,24 @@ export default async function plugin(bb: BbPluginApi) {
     await savePool();
   }
 
-  async function askReviewer(entry: PooledReviewer, prompt: string, deadline: number, providerId: string, model: string | null, startedAt: number, trace: Trace) {
+  async function askReviewer(
+    entry: PooledReviewer,
+    prompt: string,
+    deadline: number,
+    providerId: string,
+    model: string | null,
+    startedAt: number,
+    trace: Trace,
+    signal: AbortSignal,
+  ) {
     const afterSeq = await lastSeq(entry.threadId);
+    if (signal.aborted) throw new Cancelled();
     await bb.sdk.threads.send({
       threadId: entry.threadId,
       mode: "queue-if-active",
       input: [{ type: "text", text: `${FOLLOW_UP_PREFIX}${prompt}${NO_TOOLS}`, mentions: [] }],
     });
-    const answer = await waitForAnswer(entry.threadId, afterSeq, deadline, providerId);
+    const answer = await waitForAnswer(entry.threadId, afterSeq, deadline, providerId, signal);
     await logTimings(entry.threadId, providerId, model, "warm", startedAt, answer.turnStartedAt, Date.now(), afterSeq, trace);
     return answer.text;
   }
@@ -993,6 +1212,7 @@ export default async function plugin(bb: BbPluginApi) {
     prompt: string,
     timeoutSeconds: number,
     trace: Trace,
+    signal: AbortSignal,
   ): Promise<string> {
     if (!reviewed.environmentId) throw new Error("the reviewed thread has no environment to run the reviewer in");
     const environmentId = reviewed.environmentId;
@@ -1001,7 +1221,7 @@ export default async function plugin(bb: BbPluginApi) {
     await adoptLegacyReviewer(reviewed.id).catch(() => {});
     let release: () => void;
     try {
-      release = await acquireSlot(reviewed.id, deadline);
+      release = await acquireSlot(reviewed.id, deadline, signal);
     } catch (error) {
       if (!(error instanceof QueueTimeout)) throw error;
       trace.steps.push({ stage: "queue", result: "timeout", ms: Date.now() - requestedAt });
@@ -1016,12 +1236,17 @@ export default async function plugin(bb: BbPluginApi) {
       if (warm) {
         warm.busy = true;
         try {
-          const text = await askReviewer(warm, prompt, deadline, providerId, model, startedAt, trace);
+          const text = await askReviewer(warm, prompt, deadline, providerId, model, startedAt, trace, signal);
           warm.turns += 1;
           warm.lastUsedAt = Date.now();
           await savePool();
           return text;
         } catch (error) {
+          if (signal.aborted) {
+            // After a reload the new plugin owns this thread; leave it alone.
+            if (!disposed) await interruptReviewer(warm);
+            throw error;
+          }
           bb.log.warn(`warm reviewer failed, starting a new one: ${errorText(error)}`);
           await dropReviewer(warm);
           if (Date.now() >= deadline) throw error;
@@ -1029,6 +1254,7 @@ export default async function plugin(bb: BbPluginApi) {
           warm.busy = false;
         }
       }
+      if (signal.aborted) throw new Cancelled();
       const reviewer = await bb.sdk.threads.spawn({
         projectId: reviewed.projectId,
         providerId,
@@ -1048,14 +1274,17 @@ export default async function plugin(bb: BbPluginApi) {
       pool.push(entry);
       await savePool();
       try {
-        const answer = await waitForAnswer(reviewer.id, 0, Date.now() + Math.max(1000, deadline - Date.now()), providerId);
+        const answer = await waitForAnswer(reviewer.id, 0, Date.now() + Math.max(1000, deadline - Date.now()), providerId, signal);
         entry.turns = 1;
         entry.lastUsedAt = Date.now();
         await savePool();
         await logTimings(reviewer.id, providerId, model, "cold", startedAt, answer.turnStartedAt, Date.now(), 0, trace);
         return answer.text;
       } catch (error) {
-        await dropReviewer(entry);
+        if (disposed) {
+          // The new plugin owns the pool now; leave the thread alone.
+        } else if (signal.aborted) await interruptReviewer(entry);
+        else await dropReviewer(entry);
         throw error;
       } finally {
         entry.busy = false;
@@ -1068,7 +1297,7 @@ export default async function plugin(bb: BbPluginApi) {
 
   // On load: earlier reviewer threads are idle now; a "Reviewing…" left by a
   // review the reload cut short is cleared (its approval card stays with you).
-  void (async () => {
+  const ready = (async () => {
     limits = (await readConfig()).concurrency;
     const stored = pooledSchema.safeParse(await bb.storage.kv.get(REVIEWERS_KEY));
     if (stored.success) pool.push(...stored.data.map((entry) => ({ ...entry, busy: false })));
@@ -1096,6 +1325,7 @@ export default async function plugin(bb: BbPluginApi) {
     user: ReturnType<typeof selectUserContext>,
     config: ReviewerConfig,
     trace: Trace,
+    signal: AbortSignal,
   ): Promise<{ decision: Decision; by: ReviewRecord["by"]; reason: string } | null> {
     const preset = config.preScreen.service as DecisionPreset | "off";
     const apiKey = readKey();
@@ -1112,7 +1342,7 @@ export default async function plugin(bb: BbPluginApi) {
         method: "POST",
         headers: { authorization: `Bearer ${apiKey}`, "content-type": "application/json" },
         body: JSON.stringify(requestBody),
-        signal: AbortSignal.timeout(4000),
+        signal: AbortSignal.any([AbortSignal.timeout(4000), signal]),
       });
       const body: unknown = await response.json().catch(() => null);
       const needsHuman = response.ok ? readNeedsHuman(body) : null;
@@ -1134,6 +1364,7 @@ export default async function plugin(bb: BbPluginApi) {
       }
       return null;
     } catch (error) {
+      if (signal.aborted) throw new Cancelled();
       bb.log.warn(`decision pre-screen failed (${Date.now() - startedAt} ms): ${errorText(error)}`);
       trace.steps.push({ stage: "pre-screen", result: "error", ms: Date.now() - startedAt, detail: { preset, model, error: errorText(error).slice(0, 300) } });
       return null;
@@ -1195,12 +1426,13 @@ export default async function plugin(bb: BbPluginApi) {
     context: {
       providerId: string;
       threadTitle: string | null;
-      messages: string[];
-      past: PastDecision[];
+      /** The user's messages and earlier decisions; read only when rules do not settle it. */
+      load: () => Promise<{ messages: string[]; past: PastDecision[] }>;
       threadModel: string | null;
       threadReasoningLevel: string | null;
     },
     trace: Trace,
+    signal: AbortSignal,
   ): Promise<{ decision: Decision; by: ReviewRecord["by"]; reason: string }> {
     const config = await readConfig();
     const allow = parseRules(config.allowRules);
@@ -1215,7 +1447,7 @@ export default async function plugin(bb: BbPluginApi) {
     const guardedRule = matchingRule(request, guardedRules.rules);
     let guarded: { rule: string; userWords: string } | undefined;
     if (guardedRule) {
-      const userWords = userAskedFor(guardedRule, context.messages);
+      const userWords = userAskedFor(guardedRule, (await context.load()).messages);
       trace.steps.push({ stage: "guarded", result: userWords ? "user-asked" : "deny", detail: { rule: guardedRule.source, userWords } });
       if (!userWords) {
         return { decision: "deny", by: "rule", reason: `Matches rule ${guardedRule.source}, denied unless you ask for it in this thread` };
@@ -1228,21 +1460,23 @@ export default async function plugin(bb: BbPluginApi) {
         return { decision: ruled.decision, by: "rule", reason: `Matches rule ${ruled.rule.source}` };
       }
     }
-    const precedents = findPrecedents(request, context.past);
-    if (precedents.exactUser?.decision === "allow") {
+    const { messages, past } = await context.load();
+    const precedents = findPrecedents(request, past);
+    // A guarded action always goes to the model, which weighs your latest words.
+    if (!guarded && precedents.exactUser?.decision === "allow") {
       trace.steps.push({ stage: "precedent", result: "allow" });
       return { decision: "allow", by: "precedent", reason: "You allowed this same request earlier in this thread." };
     }
-    const user = selectUserContext(context.messages, request);
+    const user = selectUserContext(messages, request);
     trace.context = {
-      userMessages: context.messages.length,
+      userMessages: messages.length,
       latestChars: user.latest?.length ?? 0,
       firstChars: user.first?.length ?? 0,
       earlier: user.earlier,
       precedents: precedents.similar.map((entry) => ({ decision: entry.decision, by: entry.by, headline: entry.request.headline.slice(0, 200) })),
     };
     if (!guarded) {
-      const fast = await preScreen(request, user, config, trace);
+      const fast = await preScreen(request, user, config, trace, signal);
       if (fast) return fast;
     }
     const choice = await readReviewerChoice();
@@ -1262,33 +1496,36 @@ export default async function plugin(bb: BbPluginApi) {
       ...(guarded ? { guarded } : {}),
     }, config.reviewerPolicy.trim() || DEFAULT_REVIEW_POLICY);
     trace.reviewerPrompt = prompt;
-    bb.log.info(`review prompt: ${prompt.length} chars, ${context.messages.length} user messages, ${precedents.similar.length} precedents`);
+    bb.log.info(`review prompt: ${prompt.length} chars, ${messages.length} user messages, ${precedents.similar.length} precedents`);
     try {
       const target =
         choice.kind === "model"
           ? { providerId: choice.providerId, model: choice.model, reasoningLevel: choice.reasoningLevel ?? null }
           : { providerId: reviewed.providerId, model: context.threadModel, reasoningLevel: context.threadReasoningLevel };
-      const output = await runBbReviewer(reviewed, target.providerId, target.model, target.reasoningLevel, prompt, config.timeoutSeconds, trace);
+      const output = await runBbReviewer(reviewed, target.providerId, target.model, target.reasoningLevel, prompt, config.timeoutSeconds, trace, signal);
       return { ...parseVerdict(output), by: "model" };
     } catch (error) {
+      if (signal.aborted) throw new Cancelled();
       bb.log.warn(`reviewer failed: ${errorText(error)}`);
       trace.steps.push({ stage: "reviewer", result: "error", detail: { error: errorText(error).slice(0, 300) } });
       return { decision: "ask", by: "error", reason: errorText(error).slice(0, 300) };
     }
   }
 
-  async function record(threadId: string, entry: ReviewRecord) {
-    const stored = await readStored(threadId);
-    const counts = { ...(stored.counts ?? { allow: 0, deny: 0, ask: 0 }) };
-    counts[entry.decision] += 1;
-    const reviewedIds = stored.reviewedIds ?? [];
-    // Another request of this thread may still be under review; keep its "Reviewing…" then.
-    const othersRunning = [...inFlight].filter((key) => key.startsWith(`${threadId}:`) && key !== `${threadId}:${entry.interactionId}`).length > 0;
-    await writeStored(threadId, {
-      counts,
-      recent: [entry, ...(stored.recent ?? [])].slice(0, RECENT_LIMIT),
-      reviewedIds: entry.decision === "ask" ? reviewedIds : [entry.interactionId, ...reviewedIds].slice(0, REVIEWED_IDS_LIMIT),
-      ...(othersRunning ? {} : { reviewing: null }),
+  /** Keeps a finished review's decision; its "Reviewing…" moves to another running review, or goes. */
+  function record(threadId: string, entry: ReviewRecord): Promise<void> {
+    setActive(threadId, entry.interactionId, null);
+    return withThreadLock(threadId, async () => {
+      const stored = await readStored(threadId);
+      const counts = { ...(stored.counts ?? { allow: 0, deny: 0, ask: 0 }) };
+      counts[entry.decision] += 1;
+      const reviewedIds = stored.reviewedIds ?? [];
+      await writeStored(threadId, {
+        counts,
+        recent: [entry, ...(stored.recent ?? [])].slice(0, RECENT_LIMIT),
+        reviewedIds: entry.decision === "ask" ? reviewedIds : [entry.interactionId, ...reviewedIds].slice(0, REVIEWED_IDS_LIMIT),
+        reviewing: currentReviewing(threadId),
+      });
     });
   }
 
@@ -1302,22 +1539,64 @@ export default async function plugin(bb: BbPluginApi) {
     const payload = interaction.payload as { availableDecisions?: readonly string[]; subject?: { kind?: string; permissions?: unknown } };
     const available = payload.availableDecisions ?? [];
 
-    const turn = await latestUserTurn(thread.id);
+    // A short read of the newest turns decides whether to review at all; the
+    // full history (user messages, earlier decisions) is read only if rules
+    // leave the request open, so a rule-decided one costs a few calls.
+    const turn = await turnSettings(thread.id);
     const scope = await scopeFor(thread.id, thread.providerId, turn.permissionMode);
     if (!scope.active) return;
+    let history: Promise<{ messages: string[]; past: PastDecision[] }> | null = null;
+    const load = () =>
+      (history ??= (async () => {
+        const [full, past] = await Promise.all([
+          turn.complete ? turn : latestUserTurn(thread.id),
+          pastDecisions(thread.id, new Set(scope.stored.reviewedIds ?? [])),
+        ]);
+        return { messages: full.messages, past };
+      })());
 
     const headline = request.headline.slice(0, 300);
-    await writeStored(thread.id, { reviewing: { headline, startedAt: Date.now() } });
+    setActive(thread.id, interaction.id, { headline, startedAt: Date.now() });
+    await syncReviewing(thread.id);
     const startedAt = Date.now();
     const trace: Trace = { steps: [] };
-    const verdict = await decide(request, thread, {
-      providerId: thread.providerId,
-      threadTitle: thread.title,
-      messages: turn.messages,
-      past: await pastDecisions(thread.id, new Set(scope.stored.reviewedIds ?? [])),
-      threadModel: turn.model,
-      threadReasoningLevel: turn.reasoningLevel,
-    }, trace);
+    // You can answer the card yourself while the reviewer still thinks; then
+    // the review stops, its reviewer's turn is interrupted (the thread stays
+    // warm for the next request) and "Reviewing…" goes.
+    const controller = new AbortController();
+    controllers.add(controller);
+    const stopWatching = watchSettled(thread.id, interaction.id, CANCEL_POLL_MS, () => {
+      controller.abort();
+      bb.log.info(`interaction ${interaction.id} was settled before the reviewer answered; stopping its review`);
+      if (setActive(thread.id, interaction.id, null)) void syncReviewing(thread.id).catch(() => {});
+    });
+    let verdict: Awaited<ReturnType<typeof decide>> | undefined;
+    try {
+      verdict = await decide(
+        request,
+        thread,
+        {
+          providerId: thread.providerId,
+          threadTitle: thread.title,
+          load,
+          threadModel: turn.model,
+          threadReasoningLevel: turn.reasoningLevel,
+        },
+        trace,
+        controller.signal,
+      );
+    } catch (error) {
+      if (!controller.signal.aborted) throw error;
+    } finally {
+      stopWatching();
+      controllers.delete(controller);
+    }
+    if (controller.signal.aborted || verdict === undefined) {
+      // Settled before the reviewer answered (or the plugin reloaded). The
+      // early clear may have failed; write "Reviewing…" again now.
+      if (!disposed) await syncReviewing(thread.id).catch(() => {});
+      return;
+    }
 
     let decision = verdict.decision;
     if (decision === "allow" && !available.includes("allow_once")) decision = "ask";
@@ -1346,11 +1625,14 @@ export default async function plugin(bb: BbPluginApi) {
         await bb.sdk.threads.interactions.resolve({ threadId: thread.id, interactionId: interaction.id, resolution });
       } catch (error) {
         bb.log.info(`interaction ${interaction.id} was settled elsewhere: ${errorText(error)}`);
-        await writeStored(thread.id, { reviewing: null });
         return;
       }
     }
     await record(thread.id, entry);
+    // Left to you: tell the header row the moment you answer it.
+    if (decision === "ask") {
+      watchSettled(thread.id, interaction.id, ASK_POLL_MS, () => bb.realtime.publish(CHANGED, { threadId: thread.id }), ASK_WATCH_MS);
+    }
     saveTrace({
       interactionId: interaction.id,
       at: entry.at,
@@ -1381,6 +1663,9 @@ export default async function plugin(bb: BbPluginApi) {
 
   bb.events.on("interaction.pending", async ({ thread, interaction }) => {
     const key = `${thread.id}:${interaction.id}`;
+    // Start-up clears "Reviewing…" left by a reload and loads the pool; a review must not race it.
+    await ready;
+    if (disposed) return;
     if (thread.originPluginId === PLUGIN_ID) {
       if (interaction.payload.kind === "approval" && interaction.status === "pending") {
         await bb.sdk.threads.interactions
@@ -1404,9 +1689,10 @@ export default async function plugin(bb: BbPluginApi) {
       );
     } catch (error) {
       bb.log.error(`review failed for ${key}: ${error instanceof Error ? (error.stack ?? error.message) : String(error)}`);
-      await writeStored(thread.id, { reviewing: null }).catch(() => {});
     } finally {
       inFlight.delete(key);
+      // Any way out of a review (an error, a cancel, settled elsewhere) takes its "Reviewing…" down.
+      if (setActive(thread.id, interaction.id, null) && !disposed) await syncReviewing(thread.id).catch(() => {});
     }
   });
 
@@ -1427,15 +1713,93 @@ export default async function plugin(bb: BbPluginApi) {
    * thread's interaction events (so requests you settled yourself are there
    * too) joined with this plugin's traces.
    */
-  async function threadHistory(threadId: string, limit: number): Promise<ThreadHistory> {
-    interface Seen {
-      at: number;
-      settledAt: number | null;
-      status: string;
-      resolution: unknown;
-      payload: unknown;
+  interface SeenInteraction {
+    at: number;
+    settledAt: number | null;
+    status: string;
+    resolution: unknown;
+    payload: unknown;
+  }
+  /**
+   * The approvals read from a thread's events so far, per thread. The
+   * Approvals tab polls every few seconds while a request is open; with this
+   * each poll reads only the events since the last one, not the whole thread.
+   */
+  interface HistoryCache {
+    seen: Map<string, SeenInteraction>;
+    lastSeq: number;
+    truncated: boolean;
+    limit: number;
+    usedAt: number;
+  }
+  const historyCache = new Map<string, HistoryCache>();
+
+  function interactionOf(row: { data: unknown }) {
+    const interaction = (row.data as { interaction?: { id?: string; status?: string; resolution?: unknown; payload?: { kind?: string } } }).interaction;
+    return interaction?.id && interaction.payload?.kind === "approval" ? (interaction as typeof interaction & { id: string }) : null;
+  }
+
+  /** Adds events newer than the cache saw, oldest first, so the latest status wins. */
+  async function catchUpHistory(threadId: string, cache: HistoryCache): Promise<boolean> {
+    for (let pages = 0; pages < 40; pages += 1) {
+      const rows = await bb.sdk.threads.events.list({
+        threadId,
+        types: ["system/interaction/lifecycle"],
+        order: "asc",
+        limit: String(EVENT_PAGE),
+        afterSeq: String(cache.lastSeq),
+      });
+      for (const row of rows) {
+        cache.lastSeq = Math.max(cache.lastSeq, row.seq);
+        const interaction = interactionOf(row);
+        if (!interaction) continue;
+        const settled = interaction.status === "resolved" || STOPPED.has(interaction.status ?? "");
+        const entry = cache.seen.get(interaction.id);
+        if (entry) {
+          entry.status = interaction.status ?? entry.status;
+          entry.resolution = interaction.resolution ?? entry.resolution;
+          entry.settledAt = settled ? row.createdAt : entry.settledAt;
+          entry.at = Math.min(entry.at, row.createdAt);
+        } else {
+          cache.seen.set(interaction.id, {
+            at: row.createdAt,
+            settledAt: settled ? row.createdAt : null,
+            status: interaction.status ?? "pending",
+            resolution: interaction.resolution ?? null,
+            payload: interaction.payload,
+          });
+        }
+      }
+      if (rows.length < EVENT_PAGE) return true;
     }
-    const seen = new Map<string, Seen>();
+    return false;
+  }
+
+  /** Keeps a long thread's cache to its newest approvals; older ones need a full read again. */
+  function capHistory(cache: HistoryCache) {
+    const keep = Math.max(cache.limit, HISTORY_CACHE_ITEMS);
+    if (cache.seen.size <= keep * 1.5) return;
+    // An open approval stays however old it is: dropped, it would come back
+    // with its settle time as its start time once you answer it.
+    const open = (entry: SeenInteraction) => entry.status === "pending" || entry.status === "resolving";
+    const entries = [...cache.seen.entries()].sort((left, right) => right[1].at - left[1].at);
+    const newest = entries.slice(0, keep);
+    const olderOpen = entries.slice(keep).filter(([, entry]) => open(entry));
+    cache.seen = new Map([...newest, ...olderOpen]);
+    cache.limit = keep;
+    cache.truncated = true;
+  }
+
+  async function threadHistory(threadId: string, limit: number): Promise<ThreadHistory> {
+    const cached = historyCache.get(threadId);
+    // A cache that holds the whole thread (not truncated) serves any limit.
+    if (cached && (cached.limit >= limit || !cached.truncated) && (await catchUpHistory(threadId, cached))) {
+      cached.usedAt = Date.now();
+      capHistory(cached);
+      return buildHistory(threadId, cached.seen, limit, cached.truncated);
+    }
+    const seen = new Map<string, SeenInteraction>();
+    let lastSeq = 0;
     let beforeSeq: number | null = null;
     let pages = 0;
     let truncated = false;
@@ -1448,13 +1812,14 @@ export default async function plugin(bb: BbPluginApi) {
         ...(beforeSeq !== null ? { beforeSeq: String(beforeSeq) } : {}),
       });
       for (const row of rows) {
-        const interaction = (row.data as { interaction?: { id?: string; status?: string; resolution?: unknown; payload?: { kind?: string } } }).interaction;
-        if (!interaction?.id || interaction.payload?.kind !== "approval") continue;
+        lastSeq = Math.max(lastSeq, row.seq);
+        const interaction = interactionOf(row);
+        if (!interaction) continue;
         const entry = seen.get(interaction.id);
         if (!entry) {
           seen.set(interaction.id, {
             at: row.createdAt,
-            settledAt: interaction.status === "resolved" || interaction.status === "cancelled" || interaction.status === "expired" ? row.createdAt : null,
+            settledAt: interaction.status === "resolved" || STOPPED.has(interaction.status ?? "") ? row.createdAt : null,
             status: interaction.status ?? "pending",
             resolution: interaction.resolution ?? null,
             payload: interaction.payload,
@@ -1471,8 +1836,21 @@ export default async function plugin(bb: BbPluginApi) {
       }
       beforeSeq = rows[rows.length - 1]!.seq;
     }
-    const traces = new Map(selectTraces({ threadId, limit: 2000 }).map((row) => [row.interaction_id, row]));
-    const stored = await readStored(threadId);
+    historyCache.set(threadId, { seen, lastSeq, truncated, limit, usedAt: Date.now() });
+    if (historyCache.size > HISTORY_CACHE_THREADS) {
+      const oldest = [...historyCache.entries()].sort((left, right) => left[1].usedAt - right[1].usedAt)[0];
+      if (oldest) historyCache.delete(oldest[0]);
+    }
+    return buildHistory(threadId, seen, limit, truncated);
+  }
+
+  function buildHistory(threadId: string, seen: Map<string, SeenInteraction>, limit: number, truncated: boolean): ThreadHistory {
+    // Only the columns the list shows: prompts and context stay in the database.
+    const traces = new Map(
+      (db
+        .prepare(`SELECT interaction_id, steps_json, decision, decided_by, reason, permission_mode, total_ms FROM traces WHERE thread_id = ? ORDER BY at DESC LIMIT 2000`)
+        .all(threadId) as Pick<TraceDbRow, "interaction_id" | "steps_json" | "decision" | "decided_by" | "reason" | "permission_mode" | "total_ms">[]).map((row) => [row.interaction_id, row]),
+    );
     const items: HistoryItem[] = [];
     for (const [interactionId, entry] of seen) {
       const request = summarizeApproval(entry.payload);
@@ -1484,7 +1862,7 @@ export default async function plugin(bb: BbPluginApi) {
       const resolved = entry.status === "resolved";
       const allowed = resolved && (decision === "allow_once" || decision === "allow_for_session" || decision === "accept");
       const pluginSettled = trace !== undefined && trace.decision !== "ask";
-      const reviewingNow = stored.reviewing != null && !resolved && entry.status !== "cancelled" && entry.status !== "expired" && inFlight.has(`${threadId}:${interactionId}`);
+      const reviewingNow = !resolved && !STOPPED.has(entry.status) && (activeReviews.get(threadId)?.has(interactionId) ?? false);
       items.push({
         interactionId,
         at: entry.at,
@@ -1493,7 +1871,7 @@ export default async function plugin(bb: BbPluginApi) {
         headline: request?.headline ?? "Approval request",
         cwd: request?.cwd ?? null,
         agentReason: (entry.payload as { reason?: unknown } | null)?.reason && typeof (entry.payload as { reason?: unknown }).reason === "string" ? ((entry.payload as { reason: string }).reason) : null,
-        status: resolved ? (allowed ? "allowed" : "denied") : entry.status === "cancelled" || entry.status === "expired" ? "cancelled" : reviewingNow ? "reviewing" : "waiting",
+        status: resolved ? (allowed ? "allowed" : "denied") : STOPPED.has(entry.status) ? "cancelled" : reviewingNow ? "reviewing" : "waiting",
         decidedBy: !resolved ? "none" : pluginSettled ? (trace!.decided_by as HistoryItem["decidedBy"]) : "you",
         reason: trace?.reason ?? null,
         leftToYou: trace?.decision === "ask",
@@ -1700,7 +2078,12 @@ export default async function plugin(bb: BbPluginApi) {
               context_json: undefined,
             }),
           );
-          writeFileSync(file, lines.join("\n") + (lines.length ? "\n" : ""), { mode: 0o600 });
+          try {
+            // A new file only: this command must not be a way to overwrite one.
+            writeFileSync(file, lines.join("\n") + (lines.length ? "\n" : ""), { mode: 0o600, flag: "wx" });
+          } catch (error) {
+            return { exitCode: 1, stderr: `Could not write ${file}: ${errorText(error)}. Pick a path that does not exist yet.` };
+          }
           return out({ file, rows: lines.length }, `Wrote ${lines.length} traces to ${file}`);
         }
         case "providers": {

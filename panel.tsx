@@ -2,41 +2,13 @@
 // thread, who settled it and why, with the reviewer's stages. The segment
 // above the composer keeps only a short summary and opens this tab.
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { experimental_copyToClipboard, useRealtime, useRpc, type ExperimentalThreadTabProps } from "@get-bb/plugin-sdk/app";
-import type { HistoryItem, ThreadHistory, ThreadReviewState, rpcContract } from "./server";
+import { experimental_copyToClipboard, useRpc, type ExperimentalThreadTabProps } from "@get-bb/plugin-sdk/app";
+import type { HistoryItem, rpcContract } from "./server";
+import { useReviewState, useThreadHistory } from "@/lib/review-state";
 import { Icon } from "@/components/ui/icon";
 import { cn } from "@/lib/utils";
 
-const CHANGED = "approval-reviewer:changed";
-
 export const APPROVALS_TAB = { id: "approvals", context: { kind: "thread" as const }, availability: "action" as const };
-
-export function useThreadHistory(threadId: string, enabled = true) {
-  const rpc = useRpc<typeof rpcContract>();
-  const [history, setHistory] = useState<ThreadHistory | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const refetch = useCallback(() => {
-    if (!enabled) return;
-    rpc.call("thread_history", { threadId }).then(
-      (next) => {
-        setHistory(next);
-        setError(null);
-      },
-      (cause: unknown) => setError(cause instanceof Error ? cause.message : String(cause)),
-    );
-  }, [rpc, threadId, enabled]);
-  useEffect(refetch, [refetch]);
-  const live = enabled && (history?.items.some((item) => item.status === "waiting" || item.status === "reviewing") ?? false);
-  useEffect(() => {
-    if (!live) return;
-    const timer = setInterval(refetch, 3000);
-    return () => clearInterval(timer);
-  }, [live, refetch]);
-  useRealtime(CHANGED, (payload) => {
-    if ((payload as { threadId?: unknown } | null)?.threadId === threadId) refetch();
-  });
-  return { history, error, refetch };
-}
 
 // ---------------------------------------------------------------------------
 // Presentation helpers
@@ -185,9 +157,8 @@ function median(values: number[]): number | null {
 }
 
 export function ApprovalsTab({ threadId }: ExperimentalThreadTabProps) {
-  const rpc = useRpc<typeof rpcContract>();
   const { history, error } = useThreadHistory(threadId);
-  const [state, setState] = useState<ThreadReviewState | null>(null);
+  const { state } = useReviewState(threadId);
   const [filter, setFilter] = useState<Filter>("all");
   const [query, setQuery] = useState("");
   const [focused, clearFocus] = useFocusRequest(threadId);
@@ -197,13 +168,6 @@ export function ApprovalsTab({ threadId }: ExperimentalThreadTabProps) {
     setFilter("all");
     setQuery("");
   }, [focused]);
-  const loadState = useCallback(() => {
-    rpc.call("thread_state", { threadId }).then(setState, () => setState(null));
-  }, [rpc, threadId]);
-  useEffect(loadState, [loadState]);
-  useRealtime(CHANGED, (payload) => {
-    if ((payload as { threadId?: unknown } | null)?.threadId === threadId) loadState();
-  });
 
   const items = history?.items ?? [];
   const stats = useMemo(() => {

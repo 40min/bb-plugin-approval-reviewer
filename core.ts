@@ -161,19 +161,63 @@ function globToRegExp(glob: string): RegExp {
 }
 
 /** Shell constructs that can hide another command behind a harmless prefix. */
-const HIDDEN_EXECUTION = /\$\(|`|<\(|>\(|\beval\b|\bsource\b|(^|[\s;&|])\.\s/;
-const COMMAND_SEPARATORS = /\s*(?:&&|\|\||;|\|)\s*/;
+const HIDDEN_EXECUTION = /\$\(|`|<\(|>\(|=\(|\beval\b|\bsource\b|(^|[\s;&|])\.\s/;
+/** Options that make a reading command write a file (`git diff --output=…`), which a prefix rule cannot vouch for. */
+const WRITES_FILE_OPTION = /(^|\s)--output(=|\s|$)/;
+/** Between simple commands: and/or lists, pipes, `;`, a background `&` and a new line. */
+const COMMAND_SEPARATORS = /\s*(?:&&|\|\||\|&|;|\||&|\r?\n|\r)\s*/;
+const LINE_CONTINUATION = /\\\r?\n/g;
+/** Redirections that only merge or drop output (`2>&1`, `>/dev/null`); they write no file. */
+const HARMLESS_REDIRECT = /\s*(?:\d*>&\d+|&>>?\s*\/dev\/null|\d*>>?\s*\/dev\/null|\d*<\s*\/dev\/null)(?=$|[\s;&|])/g;
 
-/**
- * Splits a command line into simple commands. Returns null when the line hides
- * execution (substitution, eval), so prefix rules cannot vouch for it.
- */
-export function splitCommand(command: string): string[] | null {
-  if (HIDDEN_EXECUTION.test(command)) return null;
-  return command
+/** The line as the shell reads it: a backslash-newline joins the two lines with nothing between. */
+function unwrapLines(command: string): string {
+  return command.replace(LINE_CONTINUATION, "");
+}
+
+/** The simple commands of a line, whatever it hides; deny rules look at every one. */
+function commandParts(command: string): string[] {
+  return unwrapLines(command)
+    .replace(HARMLESS_REDIRECT, "")
     .split(COMMAND_SEPARATORS)
     .map((part) => part.trim())
     .filter((part) => part !== "");
+}
+
+/**
+ * Splits a command line into simple commands for allow rules. Returns null
+ * when the line hides execution (substitution, eval) or writes a file with a
+ * redirection, so prefix rules cannot vouch for it.
+ */
+export function splitCommand(command: string): string[] | null {
+  if (HIDDEN_EXECUTION.test(unwrapLines(command))) return null;
+  const parts = commandParts(command);
+  if (parts.some((part) => part.includes(">") || WRITES_FILE_OPTION.test(part))) return null;
+  return parts;
+}
+
+/** Programs that run the rest of their line as another command. */
+const WRAPPERS = new Set(["sudo", "doas", "env", "command", "exec", "nohup", "time", "nice", "ionice", "stdbuf", "timeout", "xargs"]);
+
+/**
+ * A simple command as written, and as deny rules should also see it: without
+ * the program's directory (`/usr/bin/sudo`), leading `VAR=value` and wrappers
+ * (`env`, `nohup`, `sudo`) with their flags.
+ */
+function commandVariants(part: string): string[] {
+  const variants = new Set([part]);
+  let tokens = part.split(/\s+/).filter((token) => token !== "");
+  for (let step = 0; step < 8 && tokens.length > 0; step += 1) {
+    // VAR=value first: its value may hold a path (`PATH=/usr/bin`), which is not the program's directory.
+    const assignment = /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[0]!);
+    const program = assignment ? tokens[0]! : tokens[0]!.replace(/^\\/, "").replace(/^.*\//, "");
+    tokens = [program, ...tokens.slice(1)];
+    variants.add(tokens.join(" "));
+    if (!assignment && !WRAPPERS.has(program)) break;
+    tokens = tokens.slice(1);
+    while (tokens[0]?.startsWith("-") || /^\d+[smhd]?$/.test(tokens[0] ?? "x")) tokens = tokens.slice(1);
+  }
+  return [...variants];
 }
 
 function commandMatches(prefix: string, command: string): boolean {
@@ -230,8 +274,7 @@ function ruleMatches(rule: Rule, request: RequestSummary): boolean {
  */
 function anyPartDenied(rule: Rule, request: RequestSummary): boolean {
   if (rule.action !== "command" || request.command === null) return ruleMatches(rule, request);
-  const parts = splitCommand(request.command) ?? [request.command];
-  return parts.some((part) => commandMatches(rule.target, part));
+  return commandParts(request.command).some((part) => commandVariants(part).some((variant) => commandMatches(rule.target, variant)));
 }
 
 /** Deny rules win over allow rules; no match leaves the decision to the model. */
@@ -319,20 +362,33 @@ export function buildReviewerPrompt(request: RequestSummary, context: ReviewCont
   return lines.filter((line): line is string => line !== null).join("\n");
 }
 
-/** Reads the last JSON verdict in the model's reply; anything else is "ask". */
-export function parseVerdict(output: string): { decision: Decision; reason: string } {
-  const candidates = output.match(/\{[^{}]*\}/g) ?? [];
-  for (const candidate of candidates.reverse()) {
-    try {
-      const parsed: unknown = JSON.parse(candidate);
-      if (!isRecord(parsed)) continue;
-      const decision = parsed.decision;
-      if (decision !== "allow" && decision !== "deny" && decision !== "ask") continue;
-      const reason = str(parsed.reason)?.slice(0, 500) ?? "No reason given.";
-      return { decision, reason };
-    } catch {}
+function readVerdict(text: string): { decision: Decision; reason: string } | null {
+  try {
+    const parsed: unknown = JSON.parse(text);
+    if (!isRecord(parsed)) return null;
+    const decision = parsed.decision;
+    if (decision !== "allow" && decision !== "deny" && decision !== "ask") return null;
+    return { decision, reason: str(parsed.reason)?.slice(0, 500) ?? "No reason given." };
+  } catch {
+    return null;
   }
-  return { decision: "ask", reason: "The reviewer gave no readable verdict." };
+}
+
+/**
+ * Reads the model's verdict: its last line, as the prompt asks. A reply that
+ * ends otherwise counts only if every JSON verdict in it agrees, so a verdict
+ * quoted from the request cannot outvote the model's own; anything else is "ask".
+ */
+export function parseVerdict(output: string): { decision: Decision; reason: string } {
+  const lines = output.trim().split(/\r?\n/);
+  const last = readVerdict(lines[lines.length - 1]!.trim().replace(/^```(?:json)?|```$/g, "").trim());
+  if (last) return last;
+  const found = (output.match(/\{[^{}]*\}/g) ?? []).map(readVerdict).filter((verdict) => verdict !== null);
+  if (found.length === 0) return { decision: "ask", reason: "The reviewer gave no readable verdict." };
+  if (new Set(found.map((verdict) => verdict.decision)).size > 1) {
+    return { decision: "ask", reason: "The reviewer's reply held conflicting verdicts." };
+  }
+  return found[found.length - 1]!;
 }
 
 /** Where the reviewer works for one provider. */
@@ -560,7 +616,14 @@ export function findPrecedents(
   past: readonly PastDecision[],
 ): { exactUser: PastDecision | null; similar: PastDecision[] } {
   const sorted = [...past].sort((left, right) => right.at - left.at);
-  const same = (other: RequestSummary) => other.kind === request.kind && other.headline === request.headline;
+  // The same request: same kind and headline, in the same directory, and for a
+  // tool the same arguments (its headline is only the tool's title).
+  const argumentsOf = (summary: RequestSummary) => summary.details.filter((line) => line.startsWith("Detail: ")).join("\n");
+  const same = (other: RequestSummary) =>
+    other.kind === request.kind &&
+    other.headline === request.headline &&
+    other.cwd === request.cwd &&
+    (request.kind !== "tool_use" || argumentsOf(other) === argumentsOf(request));
   const exactUser = sorted.find((entry) => entry.by === "user" && same(entry.request)) ?? null;
   const mine = programs(request);
   const similar = sorted

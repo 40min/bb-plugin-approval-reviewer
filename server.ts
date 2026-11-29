@@ -1439,7 +1439,7 @@ export default async function plugin(bb: BbPluginApi) {
         threadId,
         types: ["system/interaction/lifecycle"],
         order: "desc",
-        limit: "500",
+        limit: String(EVENT_PAGE),
         ...(beforeSeq !== null ? { beforeSeq: String(beforeSeq) } : {}),
       });
       for (const row of rows) {
@@ -1459,8 +1459,8 @@ export default async function plugin(bb: BbPluginApi) {
         }
       }
       pages += 1;
-      if (rows.length < 500) break;
-      if (pages >= 6 || seen.size >= limit) {
+      if (rows.length < EVENT_PAGE) break;
+      if (pages >= 40 || seen.size >= limit) {
         truncated = true;
         break;
       }

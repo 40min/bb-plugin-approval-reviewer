@@ -474,3 +474,17 @@ test("cooldown keys and TTLs handle pool vs host granularity, provider resets an
   assert.equal(attemptDeadline(now, now + 60_000, 1), now + 60_000);
   assert.equal(attemptDeadline(now, now + 20_000, 2), now + 15_000);
 });
+
+test("warm thread reuse and interrupted cold-start cleanup guards", async () => {
+  const { isWarmThreadReusable, shouldKeepInterruptedWarm } = await import("./core.ts");
+  assert.equal(isWarmThreadReusable({ status: "idle", archivedAt: null, deletedAt: null }), true);
+  assert.equal(isWarmThreadReusable({ status: "error", archivedAt: null, deletedAt: null }), false);
+  assert.equal(isWarmThreadReusable({ status: "active", archivedAt: null, deletedAt: null }), false);
+  assert.equal(isWarmThreadReusable({ status: "idle", archivedAt: 123, deletedAt: null }), false);
+  assert.equal(isWarmThreadReusable({ status: "idle", archivedAt: null, deletedAt: 123 }), false);
+  assert.equal(isWarmThreadReusable(null), false);
+
+  assert.equal(shouldKeepInterruptedWarm({ turns: 0, hasIdentity: false }), false);
+  assert.equal(shouldKeepInterruptedWarm({ turns: 0, hasIdentity: true }), true);
+  assert.equal(shouldKeepInterruptedWarm({ turns: 1, hasIdentity: false }), true);
+});

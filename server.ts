@@ -25,8 +25,10 @@ import {
   formatReviewerTarget,
   isPoolProviderExhausted,
   isProviderUnhealthy,
+  isWarmThreadReusable,
   readNeedsHuman,
   reviewerTargetKey,
+  shouldKeepInterruptedWarm,
   type AccountPoolStatusSnapshot,
   type ClassifiedFailure,
   type DecisionPreset,
@@ -65,7 +67,10 @@ const COOLDOWNS_CHANGED = "approval-reviewer:cooldowns";
 const ACCOUNT_POOL_PLUGIN_ID = "account-pool";
 const RETRY_AVAILABILITY_METHOD = "provider-retry.v1.availability";
 const ACCOUNT_POOL_CACHE_MS = 10_000;
-const PROVIDER_HEALTH_CACHE_MS = 30_000;
+const ACCOUNT_POOL_TIMEOUT_MS = 1000;
+const PROVIDER_HEALTH_CACHE_MS = 180_000;
+const PROVIDER_HEALTH_BACKOFF_MS = 30_000;
+const PROVIDER_HEALTH_TIMEOUT_MS = 1000;
 const RECENT_LIMIT = 20;
 const EVENT_PAGE = 100;
 const USER_MESSAGE_SCAN = 300;
@@ -1187,7 +1192,7 @@ export default async function plugin(bb: BbPluginApi) {
         method: "status.get",
         input: null,
         outputSchema: accountPoolStatusOutputSchema,
-        signal: AbortSignal.timeout(1500),
+        signal: AbortSignal.timeout(ACCOUNT_POOL_TIMEOUT_MS),
       });
       accountPoolCache = { at: Date.now(), status };
       return status;
@@ -1243,20 +1248,23 @@ export default async function plugin(bb: BbPluginApi) {
     }
   }
 
-  const providerHealthCache = new Map<string, { at: number; states: Map<string, { status: string; statusMessage: string | null }> }>();
+  const providerHealthCache = new Map<string, { at: number; ttlMs: number; states: Map<string, { status: string; statusMessage: string | null }> }>();
   async function readProviderHealth(environmentId: string): Promise<Map<string, { status: string; statusMessage: string | null }>> {
     const cached = providerHealthCache.get(environmentId);
-    if (cached && Date.now() - cached.at < PROVIDER_HEALTH_CACHE_MS) return cached.states;
+    if (cached && Date.now() - cached.at < cached.ttlMs) return cached.states;
     try {
-      const response = await bb.sdk.system.providerStates({ environmentId, signal: AbortSignal.timeout(3000) });
+      const response = await bb.sdk.system.providerStates({ environmentId, signal: AbortSignal.timeout(PROVIDER_HEALTH_TIMEOUT_MS) });
       const states = new Map<string, { status: string; statusMessage: string | null }>();
       for (const provider of response.providers) {
         states.set(provider.providerId, { status: provider.status, statusMessage: provider.statusMessage ?? null });
       }
-      providerHealthCache.set(environmentId, { at: Date.now(), states });
+      providerHealthCache.set(environmentId, { at: Date.now(), ttlMs: PROVIDER_HEALTH_CACHE_MS, states });
       return states;
     } catch {
-      return new Map();
+      // On a slow server, do not stall every review on /providers/state: keep any stale snapshot and back off briefly.
+      const fallback = cached?.states ?? new Map<string, { status: string; statusMessage: string | null }>();
+      providerHealthCache.set(environmentId, { at: Date.now(), ttlMs: PROVIDER_HEALTH_BACKOFF_MS, states: fallback });
+      return fallback;
     }
   }
 
@@ -1532,12 +1540,26 @@ export default async function plugin(bb: BbPluginApi) {
    */
   async function interruptReviewer(entry: PooledReviewer) {
     try {
+      let hasIdentity = entry.turns > 0;
+      if (!hasIdentity) {
+        const identity = await bb.sdk.threads.events
+          .list({ threadId: entry.threadId, types: ["thread/identity"], order: "asc", limit: "1" })
+          .catch(() => []);
+        hasIdentity = identity.length > 0;
+      }
+      if (!shouldKeepInterruptedWarm({ turns: entry.turns, hasIdentity })) {
+        bb.log.info(`closing uninitialized cold reviewer ${entry.threadId} after cancellation`);
+        await dropReviewer(entry);
+        return;
+      }
       await bb.sdk.threads.stop({ threadId: entry.threadId });
       const until = Date.now() + STOP_SETTLE_MS;
       for (;;) {
-        const { status } = await bb.sdk.threads.get({ threadId: entry.threadId });
-        if (status === "error") throw new Error("reviewer thread failed after the stop");
-        if (status === "idle") break;
+        const current = await bb.sdk.threads.get({ threadId: entry.threadId });
+        if (current.status === "error" || current.archivedAt !== null || current.deletedAt !== null) {
+          throw new Error("reviewer thread failed after the stop");
+        }
+        if (current.status === "idle") break;
         if (Date.now() > until) throw new Error("reviewer thread did not stop in time");
         await new Promise((resolve) => setTimeout(resolve, 250));
       }
@@ -1627,10 +1649,17 @@ export default async function plugin(bb: BbPluginApi) {
   ): Promise<string> {
     const key = reviewerTargetKey(target);
     const startedAt = Date.now();
-    const warm = pool.find((entry) => entry.ownerId === reviewed.id && !entry.busy && entry.target === key && entry.turns < WARM_TURNS);
-    if (warm) {
+    for (;;) {
+      const warm = pool.find((entry) => entry.ownerId === reviewed.id && !entry.busy && entry.target === key && entry.turns < WARM_TURNS);
+      if (!warm) break;
       warm.busy = true;
       try {
+        const state = await bb.sdk.threads.get({ threadId: warm.threadId }).catch(() => null);
+        if (!isWarmThreadReusable(state)) {
+          bb.log.info(`dropping non-reusable warm reviewer ${warm.threadId} (status=${state?.status ?? "missing"})`);
+          await dropReviewer(warm);
+          continue;
+        }
         const { text } = await askReviewer(warm, prompt, attemptEnd, target, startedAt, trace, signal, fallbackIndex);
         warm.turns += 1;
         warm.lastUsedAt = Date.now();
@@ -1655,6 +1684,7 @@ export default async function plugin(bb: BbPluginApi) {
             ms: Date.now() - startedAt,
           });
         }
+        break;
       } finally {
         warm.busy = false;
       }
@@ -1854,6 +1884,9 @@ export default async function plugin(bb: BbPluginApi) {
             }
             if (effectiveRouted && error.classified.kind === "rate-limit") {
               accountPoolCache = null;
+            }
+            if (error.classified.kind === "auth") {
+              providerHealthCache.delete(environmentId);
             }
             trace.steps.push({
               stage: "reviewer",

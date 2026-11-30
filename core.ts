@@ -1215,3 +1215,24 @@ const UNHEALTHY_PROVIDER_STATUSES = new Set(["not_installed", "unauthenticated",
 export function isProviderUnhealthy(status: string | null | undefined): boolean {
   return typeof status === "string" && UNHEALTHY_PROVIDER_STATUSES.has(status);
 }
+
+/**
+ * A warm reviewer thread may be reused only while it is genuinely idle and
+ * neither archived nor deleted. Dead/errored or still-active threads must be
+ * dropped instead of receiving a follow-up review prompt.
+ */
+export function isWarmThreadReusable(
+  state: { status?: string | null; archivedAt?: number | null; deletedAt?: number | null } | null | undefined,
+): boolean {
+  return state != null && state.status === "idle" && state.archivedAt == null && state.deletedAt == null;
+}
+
+/**
+ * After a review is aborted (e.g. the user answered the approval card first),
+ * keep the reviewer thread warm only if it had already initialized a provider
+ * session (earlier completed turns or a recorded thread/identity event). An
+ * uninitialized cold-start thread stopped mid-boot can wake up late and error.
+ */
+export function shouldKeepInterruptedWarm(args: { turns: number; hasIdentity: boolean }): boolean {
+  return args.turns > 0 || args.hasIdentity;
+}

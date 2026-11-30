@@ -103,7 +103,15 @@ function ReasonCard({ item, anchor }: { item: HistoryItem; anchor: DOMRect }) {
   const status = statusOf(item);
   const stages = item.steps
     .filter((step) => step.stage === "pre-screen" || step.stage === "queue" || step.stage === "reviewer")
-    .map((step) => `${step.stage === "pre-screen" ? "pre-screen" : step.stage}${step.note ? ` ${step.note}` : ""}${step.ms !== null ? ` · ${step.ms < 1000 ? `${step.ms} ms` : `${(step.ms / 1000).toFixed(1)} s`}` : ""}`);
+    .map((step) => {
+      const prefix =
+        step.stage === "pre-screen"
+          ? "pre-screen"
+          : step.stage === "reviewer" && step.result !== "answered"
+            ? step.result.replace(/^skipped-/, "skipped ")
+            : step.stage;
+      return `${prefix}${step.note ? ` ${step.note}` : ""}${step.ms !== null ? ` · ${step.ms < 1000 ? `${step.ms} ms` : `${(step.ms / 1000).toFixed(1)} s`}` : ""}`;
+    });
   const width = Math.min(440, Math.max(280, anchor.width));
   const left = Math.max(8, Math.min(anchor.left, window.innerWidth - width - 8));
   return createPortal(
@@ -250,7 +258,7 @@ function HeaderRow({ threadId }: ExperimentalThreadHeaderRowProps) {
   // Both can hold at once: one request waits for you while the reviewer checks the next.
   return (
     <>
-      {state.reviewing ? <CheckingRow headline={state.reviewing.headline} reviewer={state.reviewer} /> : null}
+      {state.reviewing ? <CheckingRow headline={state.reviewing.headline} reviewer={state.reviewing.reviewer ?? state.reviewer} /> : null}
       {state.waitingOnYou ? <WaitingRow reason={state.waitingOnYou.reason} /> : null}
     </>
   );

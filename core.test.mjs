@@ -263,3 +263,214 @@ test("trace stats: what decided, latency, and the pre-screen's threshold evidenc
   assert.deepEqual(summary.preScreen.passedButReviewerAllowed, [0.3]);
   assert.deepEqual(summary.preScreen.passedAndReviewerStopped, [0.97]);
 });
+
+test("fallback chain deduplicates primary and configured backups including same-as-thread", async () => {
+  const { buildReviewerChain, formatReviewerTarget, reviewerTargetKey } = await import("./core.ts");
+  const primary = { providerId: "claude-code", model: "claude-haiku-5-5", reasoningLevel: "low" };
+  const chain = buildReviewerChain(primary, [
+    { providerId: "claude-code", model: "claude-haiku-5-5", reasoningLevel: "low" },
+    { providerId: "codex", model: "gpt-5.4-mini", reasoningLevel: "low" },
+    { providerId: "codex", model: "gpt-5.4-mini", reasoningLevel: "low" },
+    { providerId: "antigravity-plus", model: "gemini-3-flash", reasoningLevel: null },
+  ]);
+  assert.equal(chain.length, 3);
+  assert.deepEqual(chain.map(formatReviewerTarget), [
+    "claude-code · claude-haiku-5-5",
+    "codex · gpt-5.4-mini",
+    "antigravity-plus · gemini-3-flash",
+  ]);
+  assert.equal(reviewerTargetKey(chain[0]), "claude-code|claude-haiku-5-5|low");
+});
+
+test("classifies structured and unstructured reviewer failures for failover and warm-retry policy", async () => {
+  const { classifyReviewerFailure } = await import("./core.ts");
+  const rateLimited = classifyReviewerFailure({
+    errorInfo: { category: "rate-limit", providerCode: "quota_reached", httpStatusCode: 429 },
+    rateLimits: { status: "blocked", kind: "subscription-window", windows: [{ status: "blocked", resetsAtMs: 500_000 }] },
+    message: "quota reached",
+  });
+  assert.equal(rateLimited.kind, "rate-limit");
+  assert.equal(rateLimited.shouldFallback, true);
+  assert.equal(rateLimited.retryWarmAsCold, false);
+  assert.equal(rateLimited.resetsAtMs, 500_000);
+
+  const doorRejected = classifyReviewerFailure({ rejectedReason: "rate_limited" });
+  assert.equal(doorRejected.kind, "rate-limit");
+  assert.equal(doorRejected.retryWarmAsCold, false);
+
+  const authFailed = classifyReviewerFailure({ rejectedReason: "auth_required" });
+  assert.equal(authFailed.kind, "auth");
+  assert.equal(authFailed.retryWarmAsCold, false);
+
+  const overloaded = classifyReviewerFailure({
+    errorInfo: { category: "overloaded", providerCode: null, httpStatusCode: 529 },
+  });
+  assert.equal(overloaded.kind, "unavailable");
+  assert.equal(overloaded.retryWarmAsCold, false);
+
+  const sessionBroken = classifyReviewerFailure({
+    errorInfo: { category: "context-window-exceeded", providerCode: null, httpStatusCode: null },
+  });
+  assert.equal(sessionBroken.kind, "session");
+  assert.equal(sessionBroken.retryWarmAsCold, true);
+
+  const timedOut = classifyReviewerFailure({ timedOut: true, message: "claude-code reviewer gave no answer in time" });
+  assert.equal(timedOut.kind, "timeout");
+  assert.equal(timedOut.retryWarmAsCold, false);
+
+  // Unstructured text fallback for ACP/Pi/spawn errors
+  assert.equal(classifyReviewerFailure({ message: "HTTP 429 Too Many Requests" }).kind, "rate-limit");
+  assert.equal(classifyReviewerFailure({ message: "Provider acp is not installed on host" }).kind, "auth");
+  assert.equal(classifyReviewerFailure({ message: "fetch failed: ECONNREFUSED" }).kind, "unavailable");
+  assert.equal(classifyReviewerFailure({ message: "unexpected crash" }).retryWarmAsCold, true);
+});
+
+test("Account Pooler pre-flight respects routing, parent proxy, api-key, extra usage and family limits", async () => {
+  const { isPoolProviderExhausted } = await import("./core.ts");
+  const now = 1_000_000;
+  const emptyFamily = { fable: null, sonnet: null, opus: null, haiku: null, other: null };
+  const baseAccount = {
+    id: "acc-1",
+    provider: "claude",
+    kind: "oauth",
+    enabled: true,
+    status: "exhausted",
+    error: null,
+    heldUntil: null,
+    usageRestriction: null,
+    extraUsage: null,
+    limitWindows: [{ utilization: 1, resetAt: now + 600_000, status: "rejected" }],
+    familyWeekly: emptyFamily,
+  };
+
+  // Unsupported provider is never routed by Account Pooler
+  assert.equal(
+    isPoolProviderExhausted({ routing: { claude: true, codex: true }, parent: null, accounts: [baseAccount] }, "antigravity-plus", "gemini-3-flash", now).routed,
+    false,
+  );
+
+  // Routing off -> not routed, uses local login
+  assert.equal(
+    isPoolProviderExhausted({ routing: { claude: false, codex: true }, parent: null, accounts: [baseAccount] }, "claude-code", "claude-haiku-5-5", now).routed,
+    false,
+  );
+
+  // Parent proxy mode with parent available -> routed, NOT exhausted even with 0 local accounts
+  const proxied = isPoolProviderExhausted(
+    { routing: { claude: true, codex: true }, parent: { mode: "proxy", availability: { claude: true, codex: false } }, accounts: [] },
+    "claude-code",
+    "claude-haiku-5-5",
+    now,
+  );
+  assert.deepEqual(proxied, { routed: true, exhausted: false, retryAtMs: null, reason: null });
+
+  // All enabled accounts exhausted -> routed & exhausted with earliest retryAtMs
+  const allExhausted = isPoolProviderExhausted(
+    { routing: { claude: true, codex: true }, parent: null, accounts: [baseAccount] },
+    "claude-code",
+    "claude-haiku-5-5",
+    now,
+  );
+  assert.equal(allExhausted.routed, true);
+  assert.equal(allExhausted.exhausted, true);
+  assert.equal(allExhausted.retryAtMs, now + 600_000);
+
+  // API-key account keeps pool usable
+  const withApiKey = isPoolProviderExhausted(
+    {
+      routing: { claude: true, codex: true },
+      parent: null,
+      accounts: [baseAccount, { ...baseAccount, id: "acc-2", kind: "api-key", status: "ready", limitWindows: [] }],
+    },
+    "claude-code",
+    "claude-haiku-5-5",
+    now,
+  );
+  assert.equal(withApiKey.exhausted, false);
+
+  // Extra usage allowed keeps account usable
+  const withExtra = isPoolProviderExhausted(
+    {
+      routing: { claude: true, codex: true },
+      parent: null,
+      accounts: [{ ...baseAccount, extraUsage: { status: "allowed" } }],
+    },
+    "claude-code",
+    "claude-haiku-5-5",
+    now,
+  );
+  assert.equal(withExtra.exhausted, false);
+
+  // Family-specific limit blocks haiku but leaves sonnet usable
+  const familyAccount = {
+    ...baseAccount,
+    status: "ready",
+    limitWindows: [{ utilization: 0.4, resetAt: now + 300_000, status: "allowed" }],
+    familyWeekly: { ...emptyFamily, haiku: { utilization: 1, resetAt: now + 900_000, status: "rejected" } },
+  };
+  assert.equal(
+    isPoolProviderExhausted({ routing: { claude: true, codex: true }, parent: null, accounts: [familyAccount] }, "claude-code", "claude-haiku-5-5", now).exhausted,
+    true,
+  );
+  assert.equal(
+    isPoolProviderExhausted({ routing: { claude: true, codex: true }, parent: null, accounts: [familyAccount] }, "claude-code", "claude-sonnet-5-5", now).exhausted,
+    false,
+  );
+});
+
+test("cooldown keys and TTLs handle pool vs host granularity, provider resets and attempt deadlines", async () => {
+  const { attemptDeadline, COOLDOWN_LIMITS, computeCooldownUntil, cooldownKey } = await import("./core.ts");
+  const now = 10_000_000;
+
+  // Pool cooldown is shared across hosts and scoped by model family
+  assert.equal(
+    cooldownKey({ target: { providerId: "claude-code", model: "claude-haiku-5-5", reasoningLevel: "low" }, hostId: "h1", scope: "model", routedByPool: true }),
+    "pool:claude-code:haiku",
+  );
+  // Local/unsupported provider cooldown is scoped per host and per model (sibling models stay available)
+  assert.equal(
+    cooldownKey({ target: { providerId: "antigravity-plus", model: "claude-sonnet", reasoningLevel: null }, hostId: "h1", scope: "model", routedByPool: false }),
+    "host:h1:antigravity-plus:claude-sonnet",
+  );
+  assert.equal(
+    cooldownKey({ target: { providerId: "antigravity-plus", model: "gemini-3-flash", reasoningLevel: null }, hostId: "h1", scope: "model", routedByPool: false }),
+    "host:h1:antigravity-plus:gemini-3-flash",
+  );
+  // Auth failure blocks the provider on that host
+  assert.equal(
+    cooldownKey({ target: { providerId: "pi", model: "gpt-5", reasoningLevel: null }, hostId: "h2", scope: "auth", routedByPool: false }),
+    "host:h2:pi:auth",
+  );
+
+  // Pool says ready -> brief breath, not long cooldown
+  const rateFailure = { kind: "rate-limit", shouldFallback: true, retryWarmAsCold: false, resetsAtMs: now + 3_600_000, reason: "429" };
+  assert.equal(
+    computeCooldownUntil({ failure: rateFailure, poolAvailability: { kind: "ready" }, now, consecutiveFailures: 0 }),
+    now + COOLDOWN_LIMITS.poolReadyMs,
+  );
+  // Pool says blocked -> exact retryAt + buffer
+  assert.equal(
+    computeCooldownUntil({ failure: rateFailure, poolAvailability: { kind: "blocked", retryAt: now + 120_000 }, now, consecutiveFailures: 0 }),
+    now + 120_000 + COOLDOWN_LIMITS.rateLimitBufferMs,
+  );
+  // Not routed -> uses provider's own resetsAtMs + buffer, capped at maxMs
+  assert.equal(
+    computeCooldownUntil({ failure: rateFailure, poolAvailability: { kind: "not-routed" }, now, consecutiveFailures: 0 }),
+    now + 3_600_000 + COOLDOWN_LIMITS.rateLimitBufferMs,
+  );
+  // Session failure -> no cooldown
+  assert.equal(
+    computeCooldownUntil({
+      failure: { kind: "session", shouldFallback: true, retryWarmAsCold: true, resetsAtMs: null, reason: "ctx" },
+      poolAvailability: { kind: "not-routed" },
+      now,
+      consecutiveFailures: 0,
+    }),
+    null,
+  );
+
+  // Per-attempt deadline reserves time for backups when more than one candidate remains
+  assert.equal(attemptDeadline(now, now + 60_000, 2), now + 36_000);
+  assert.equal(attemptDeadline(now, now + 60_000, 1), now + 60_000);
+  assert.equal(attemptDeadline(now, now + 20_000, 2), now + 15_000);
+});

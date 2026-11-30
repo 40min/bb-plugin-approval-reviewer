@@ -26,7 +26,12 @@ reviewer settles it the way Claude Code and Codex Auto do:
    model (Claude Haiku through Claude Code by default), the reviewed thread's
    own model, or rules only. The review runs as a hidden, short-lived thread on
    the reviewed thread's machine with the sign-in BB already has (Account
-   Pooler included) and is deleted after it answers.
+   Pooler included) and is deleted after it answers. You can also configure an
+   ordered list of up to 5 **fallback models** (in **Who reviews** or via
+   `bb approval-reviewer fallback`): when the primary model hits rate limits or
+   is unavailable, the reviewer automatically fails over to the next model and
+   pauses the failing one until its reset time (letting Account Pooler exhaust
+   its own accounts first for pooled providers).
    The model reads your own words, not the agent's: your latest message, the
    start of your first one, and from the messages in between only the
    sentences about this action or about permission ("you may push to main",
@@ -108,7 +113,7 @@ settings fields; everything is kept in plugin storage, the pre-screen key in a
 | Section | What it sets | Default |
 | --- | --- | --- |
 | Where it reviews | Per provider: a switch for Ask and Accept edits, and for providers with their own Auto a switch "Over its Auto" | On for providers without their own Auto; off over every Auto |
-| Who reviews | A separate model (BB's provider and model picker), the thread's own model, or rules only; plus the instant pre-screen (service, model, key, threshold) | Claude Code · Haiku 5.5 · Low; pre-screen off |
+| Who reviews | A separate model (BB's provider and model picker), the thread's own model, or rules only; ordered fallback models (up to 5) with automatic cooldown; plus the instant pre-screen (service, model, key, threshold) | Claude Code · Haiku 5.5 · Low; no fallbacks; pre-screen off |
 | Rules | Three text fields, one rule per line (`command(…)`, `tool(…)`, `mcp(…)`, `file(…)`): Always allow, Deny unless I ask, Always deny; a box to try a command against them | allow `git status`, `git diff`, `git log`, `ls`, `mcp(bb-bridge/*)`; only when asked `sudo`, `git push --force`, `git push -f`; deny `rm -rf /` |
 | Parallel reviews | Reviews at once in all and per thread, when an idle reviewer thread closes, and a live count of running, waiting and warm reviews | 4 in all, 2 per thread, close after 15 min idle |
 | Advanced | Reviewer instructions (with reset to default) and the timeout | The Claude Code / Codex Auto policy; 60 s |

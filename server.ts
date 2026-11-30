@@ -14,10 +14,27 @@ import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import {
   applyRules,
+  attemptDeadline,
   buildDecisionRequest,
+  buildReviewerChain,
+  candidateCooldownKeys,
+  classifyReviewerFailure,
+  computeCooldownUntil,
+  cooldownKey,
   DECISION_PRESETS,
+  formatReviewerTarget,
+  isPoolProviderExhausted,
+  isProviderUnhealthy,
   readNeedsHuman,
+  reviewerTargetKey,
+  type AccountPoolStatusSnapshot,
+  type ClassifiedFailure,
   type DecisionPreset,
+  type PoolAvailabilityHint,
+  type ProviderErrorSnapshot,
+  type RateLimitSnapshot,
+  type ReviewerFailureKind,
+  type ReviewerModelTarget,
   matchingRule,
   userAskedFor,
   DEFAULT_REVIEW_POLICY,
@@ -44,6 +61,11 @@ const PLUGIN_ID = "approval-reviewer";
 const CHANGED = "approval-reviewer:changed";
 const REVIEWER_CHANGED = "approval-reviewer:reviewer";
 const PROVIDERS_CHANGED = "approval-reviewer:providers";
+const COOLDOWNS_CHANGED = "approval-reviewer:cooldowns";
+const ACCOUNT_POOL_PLUGIN_ID = "account-pool";
+const RETRY_AVAILABILITY_METHOD = "provider-retry.v1.availability";
+const ACCOUNT_POOL_CACHE_MS = 10_000;
+const PROVIDER_HEALTH_CACHE_MS = 30_000;
 const RECENT_LIMIT = 20;
 const EVENT_PAGE = 100;
 const USER_MESSAGE_SCAN = 300;
@@ -90,7 +112,7 @@ const recordSchema = z.object({
 export type ReviewRecord = z.infer<typeof recordSchema>;
 
 const countsSchema = z.object({ allow: z.number(), deny: z.number(), ask: z.number() });
-const reviewingSchema = z.object({ headline: z.string(), startedAt: z.number() });
+const reviewingSchema = z.object({ headline: z.string(), startedAt: z.number(), reviewer: z.string().optional() });
 
 const threadStateSchema = z.object({
   reviewer: z.string(),
@@ -156,6 +178,92 @@ const DEFAULT_RULES = {
 
 const preScreenServices = ["off", "openrouter", "typesafe-jev", "perplexity-decider", "subq-snap", "custom"] as const;
 
+const fallbackReviewerSchema = z.object({
+  providerId: z.string().min(1),
+  model: z.string().min(1),
+  reasoningLevel: z.string().min(1).optional(),
+});
+export type FallbackReviewer = z.infer<typeof fallbackReviewerSchema>;
+
+const cooldownInfoSchema = z.object({
+  key: z.string(),
+  providerId: z.string(),
+  model: z.string().nullable(),
+  kind: z.enum(["rate-limit", "unavailable", "auth", "timeout", "session", "unknown"]),
+  reason: z.string(),
+  until: z.number(),
+  routedByPool: z.boolean(),
+});
+export type CooldownInfo = z.infer<typeof cooldownInfoSchema>;
+
+/** Minimal schemas for optional Account Pooler RPCs; passthrough keeps us resilient to newer pool versions. */
+const retryAvailabilityOutputSchema = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("not-routed") }),
+  z.object({ kind: z.literal("ready") }),
+  z.object({ kind: z.literal("blocked"), retryAt: z.number() }),
+  z.object({ kind: z.literal("unavailable"), reason: z.string() }),
+]);
+
+const poolWindowSchema = z
+  .object({
+    utilization: z.number().nullable().optional().default(null),
+    resetAt: z.number().nullable().optional().default(null),
+    status: z.string().nullable().optional().default(null),
+  })
+  .passthrough();
+
+const accountPoolStatusOutputSchema = z
+  .object({
+    routing: z.object({ claude: z.boolean(), codex: z.boolean() }).passthrough(),
+    parent: z
+      .object({
+        mode: z.enum(["proxy", "isolate"]),
+        availability: z.object({ claude: z.boolean(), codex: z.boolean() }).passthrough(),
+      })
+      .passthrough()
+      .nullable()
+      .optional()
+      .default(null),
+    accounts: z.array(
+      z
+        .object({
+          id: z.string(),
+          provider: z.enum(["claude", "codex"]),
+          kind: z.enum(["oauth", "api-key"]),
+          enabled: z.boolean(),
+          status: z.enum(["disabled", "ready", "held", "exhausted", "error"]),
+          error: z.string().nullable().optional().default(null),
+          heldUntil: z.number().nullable().optional().default(null),
+          usageRestriction: z
+            .object({ reason: z.string(), resetAt: z.number().nullable().optional().default(null) })
+            .passthrough()
+            .nullable()
+            .optional()
+            .default(null),
+          extraUsage: z
+            .object({ status: z.enum(["allowed", "rejected"]) })
+            .passthrough()
+            .nullable()
+            .optional()
+            .default(null),
+          limitWindows: z.array(poolWindowSchema).optional().default([]),
+          familyWeekly: z
+            .object({
+              fable: poolWindowSchema.nullable().optional().default(null),
+              sonnet: poolWindowSchema.nullable().optional().default(null),
+              opus: poolWindowSchema.nullable().optional().default(null),
+              haiku: poolWindowSchema.nullable().optional().default(null),
+              other: poolWindowSchema.nullable().optional().default(null),
+            })
+            .passthrough()
+            .optional()
+            .default({ fable: null, sonnet: null, opus: null, haiku: null, other: null }),
+        })
+        .passthrough(),
+    ),
+  })
+  .passthrough();
+
 /** Everything the settings screen edits, kept in plugin kv (the key lives in a 0600 file). */
 const configSchema = z.object({
   allowRules: z.string().max(20000).default(DEFAULT_RULES.allowRules),
@@ -164,6 +272,8 @@ const configSchema = z.object({
   /** Empty means the built-in policy. */
   reviewerPolicy: z.string().max(8000, "Keep the instructions under 8000 characters").default(""),
   timeoutSeconds: z.number().int().min(10).max(300).default(60),
+  /** Ordered backup reviewer models tried when the primary hits limits or is unavailable. */
+  fallbackReviewers: z.array(fallbackReviewerSchema).max(5).default([]),
   preScreen: z
     .object({
       service: z.enum(preScreenServices).default("off"),
@@ -190,6 +300,7 @@ const configPatchSchema = z.object({
   denyRules: z.string().max(20000).optional(),
   reviewerPolicy: z.string().max(8000, "Keep the instructions under 8000 characters").optional(),
   timeoutSeconds: z.number().int().min(10).max(300).optional(),
+  fallbackReviewers: z.array(fallbackReviewerSchema).max(5).optional(),
   preScreen: z
     .object({
       service: z.enum(preScreenServices).optional(),
@@ -302,6 +413,14 @@ export const rpcContract = defineRpcContract({
   rule_add: {
     input: z.object({ list: z.enum(["allowRules", "guardedRules", "denyRules"]), rule: z.string().min(1).max(500) }),
     output: z.object({ added: z.boolean(), rule: z.string() }),
+  },
+  cooldowns_get: {
+    input: z.null(),
+    output: z.array(cooldownInfoSchema),
+  },
+  cooldowns_reset: {
+    input: z.object({ key: z.string().min(1).optional() }).nullable(),
+    output: z.array(cooldownInfoSchema),
   },
 });
 
@@ -422,9 +541,10 @@ export default async function plugin(bb: BbPluginApi) {
     return { decision: "none", rule: null };
   }
 
+  type ActiveReview = { headline: string; startedAt: number; reviewer?: string };
   const inFlight = new Set<string>();
   /** Requests under review now, per thread; the newest is the thread's "Reviewing…". */
-  const activeReviews = new Map<string, Map<string, { headline: string; startedAt: number }>>();
+  const activeReviews = new Map<string, Map<string, ActiveReview>>();
   /** Every running review's controller, so a plugin reload can stop them. */
   const controllers = new Set<AbortController>();
   let disposed = false;
@@ -433,8 +553,8 @@ export default async function plugin(bb: BbPluginApi) {
     for (const controller of controllers) controller.abort();
   });
 
-  function setActive(threadId: string, interactionId: string, value: { headline: string; startedAt: number } | null): boolean {
-    const forThread = activeReviews.get(threadId) ?? new Map();
+  function setActive(threadId: string, interactionId: string, value: ActiveReview | null): boolean {
+    const forThread = activeReviews.get(threadId) ?? new Map<string, ActiveReview>();
     const had = forThread.has(interactionId);
     if (value) forThread.set(interactionId, value);
     else forThread.delete(interactionId);
@@ -443,7 +563,7 @@ export default async function plugin(bb: BbPluginApi) {
     return had || value !== null;
   }
 
-  function currentReviewing(threadId: string): { headline: string; startedAt: number } | null {
+  function currentReviewing(threadId: string): ActiveReview | null {
     const active = [...(activeReviews.get(threadId)?.values() ?? [])];
     return active.sort((left, right) => right.startedAt - left.startedAt)[0] ?? null;
   }
@@ -929,6 +1049,286 @@ export default async function plugin(bb: BbPluginApi) {
     return row?.seq ?? 0;
   }
 
+  class ReviewerTurnError extends Error {
+    readonly timedOut: boolean;
+    constructor(message: string, timedOut = false) {
+      super(message);
+      this.timedOut = timedOut;
+    }
+  }
+
+  class AttemptFailedError extends Error {
+    readonly classified: ClassifiedFailure;
+    readonly poolAvailability: PoolAvailabilityHint;
+    readonly target: ReviewerModelTarget;
+    readonly ms: number;
+    constructor(args: {
+      classified: ClassifiedFailure;
+      poolAvailability: PoolAvailabilityHint;
+      target: ReviewerModelTarget;
+      ms: number;
+    }) {
+      super(args.classified.reason);
+      this.classified = args.classified;
+      this.poolAvailability = args.poolAvailability;
+      this.target = args.target;
+      this.ms = args.ms;
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Cooldowns (in-memory circuit breaker), Account Pooler hints & host health.
+
+  interface CooldownEntry {
+    key: string;
+    providerId: string;
+    model: string | null;
+    kind: ReviewerFailureKind;
+    reason: string;
+    until: number;
+    streak: number;
+    routedByPool: boolean;
+  }
+  const cooldowns = new Map<string, CooldownEntry>();
+
+  function publishCooldowns() {
+    if (!disposed) bb.realtime.publish(COOLDOWNS_CHANGED, null);
+  }
+
+  function pruneCooldowns(now = Date.now()): boolean {
+    let changed = false;
+    for (const [key, entry] of cooldowns) {
+      if (entry.until <= now) {
+        cooldowns.delete(key);
+        changed = true;
+      }
+    }
+    return changed;
+  }
+
+  function activeCooldowns(now = Date.now()): CooldownInfo[] {
+    if (pruneCooldowns(now)) publishCooldowns();
+    return [...cooldowns.values()]
+      .sort((left, right) => left.until - right.until)
+      .map(({ streak: _streak, ...info }) => info);
+  }
+
+  function findCooldown(target: ReviewerModelTarget, hostId: string | null, routedByPool: boolean, now = Date.now()): CooldownEntry | null {
+    if (pruneCooldowns(now)) publishCooldowns();
+    for (const key of candidateCooldownKeys(target, hostId, routedByPool)) {
+      const entry = cooldowns.get(key);
+      if (entry && entry.until > now) return entry;
+    }
+    return null;
+  }
+
+  function clearTargetCooldowns(target: ReviewerModelTarget, hostId: string | null, routedByPool: boolean) {
+    let changed = false;
+    for (const key of candidateCooldownKeys(target, hostId, routedByPool)) {
+      if (cooldowns.delete(key)) changed = true;
+    }
+    if (changed) publishCooldowns();
+  }
+
+  function recordCooldown(args: {
+    target: ReviewerModelTarget;
+    hostId: string | null;
+    classified: ClassifiedFailure;
+    poolAvailability: PoolAvailabilityHint;
+    routedByPool: boolean;
+    now?: number;
+  }): number | null {
+    const now = args.now ?? Date.now();
+    const scope = args.classified.kind === "auth" ? "auth" : "model";
+    const key = cooldownKey({ target: args.target, hostId: args.hostId, scope, routedByPool: args.routedByPool });
+    const previous = cooldowns.get(key);
+    const streak = previous ? previous.streak + 1 : 0;
+    const until = computeCooldownUntil({
+      failure: args.classified,
+      poolAvailability: args.poolAvailability,
+      now,
+      consecutiveFailures: streak,
+    });
+    if (until === null || until <= now) return null;
+    cooldowns.set(key, {
+      key,
+      providerId: args.target.providerId,
+      model: scope === "auth" ? null : args.target.model,
+      kind: args.classified.kind,
+      reason: args.classified.reason.slice(0, 240),
+      until,
+      streak,
+      routedByPool: args.routedByPool,
+    });
+    publishCooldowns();
+    return until;
+  }
+
+  function resetCooldowns(key?: string): CooldownInfo[] {
+    let changed = false;
+    if (key) {
+      changed = cooldowns.delete(key);
+    } else if (cooldowns.size > 0) {
+      cooldowns.clear();
+      changed = true;
+    }
+    if (changed) publishCooldowns();
+    return activeCooldowns();
+  }
+
+  let accountPoolCache: { at: number; status: AccountPoolStatusSnapshot | null } | null = null;
+  async function readAccountPoolStatus(force = false): Promise<AccountPoolStatusSnapshot | null> {
+    if (!force && accountPoolCache && Date.now() - accountPoolCache.at < ACCOUNT_POOL_CACHE_MS) {
+      return accountPoolCache.status;
+    }
+    try {
+      const status = await bb.sdk.plugins.callRpc({
+        pluginId: ACCOUNT_POOL_PLUGIN_ID,
+        method: "status.get",
+        input: null,
+        outputSchema: accountPoolStatusOutputSchema,
+        signal: AbortSignal.timeout(1500),
+      });
+      accountPoolCache = { at: Date.now(), status };
+      return status;
+    } catch {
+      // Account Pooler is not installed, disabled, or unavailable.
+      accountPoolCache = { at: Date.now(), status: null };
+      return null;
+    }
+  }
+
+  /**
+   * Asks discoverable retry-availability providers (notably Account Pooler)
+   * whether a failed reviewer turn was routed through a pool and when the
+   * earliest usable account recovers. Must run BEFORE the reviewer thread is deleted.
+   */
+  async function queryPoolRetryAvailability(threadId: string, requestId: string): Promise<PoolAvailabilityHint> {
+    try {
+      const sources = await bb.sdk.plugins.experimental_discoverRpc({
+        method: RETRY_AVAILABILITY_METHOD,
+        signal: AbortSignal.timeout(1500),
+      });
+      for (const source of sources) {
+        try {
+          const result = await bb.sdk.plugins.callRpc({
+            pluginId: source.pluginId,
+            method: RETRY_AVAILABILITY_METHOD,
+            input: { threadId, requestId },
+            outputSchema: retryAvailabilityOutputSchema,
+            signal: AbortSignal.timeout(2500),
+          });
+          if (result.kind !== "not-routed") return result;
+        } catch (error) {
+          bb.log.warn(`retry availability RPC (${source.pluginId}) failed for ${threadId}: ${errorText(error)}`);
+        }
+      }
+    } catch {
+      // Discovery unavailable on older servers or transient error.
+    }
+    return { kind: "not-routed" };
+  }
+
+  const envHostCache = new Map<string, string | null>();
+  async function hostIdForEnvironment(environmentId: string): Promise<string | null> {
+    if (envHostCache.has(environmentId)) return envHostCache.get(environmentId) ?? null;
+    try {
+      const env = await bb.sdk.environments.get({ environmentId });
+      const hostId = (env as { hostId?: unknown; host?: { id?: unknown } }).hostId ?? (env as { host?: { id?: unknown } }).host?.id;
+      const resolved = typeof hostId === "string" && hostId.length > 0 ? hostId : null;
+      envHostCache.set(environmentId, resolved);
+      return resolved;
+    } catch {
+      return null;
+    }
+  }
+
+  const providerHealthCache = new Map<string, { at: number; states: Map<string, { status: string; statusMessage: string | null }> }>();
+  async function readProviderHealth(environmentId: string): Promise<Map<string, { status: string; statusMessage: string | null }>> {
+    const cached = providerHealthCache.get(environmentId);
+    if (cached && Date.now() - cached.at < PROVIDER_HEALTH_CACHE_MS) return cached.states;
+    try {
+      const response = await bb.sdk.system.providerStates({ environmentId, signal: AbortSignal.timeout(3000) });
+      const states = new Map<string, { status: string; statusMessage: string | null }>();
+      for (const provider of response.providers) {
+        states.set(provider.providerId, { status: provider.status, statusMessage: provider.statusMessage ?? null });
+      }
+      providerHealthCache.set(environmentId, { at: Date.now(), states });
+      return states;
+    } catch {
+      return new Map();
+    }
+  }
+
+  /**
+   * Reads structured error and rate-limit events from a failed reviewer thread
+   * (plus Account Pooler availability if routed) BEFORE the thread is deleted.
+   */
+  async function inspectFailedReviewerThread(
+    threadId: string,
+    afterSeq: number,
+    fallbackMessage: string,
+    timedOut: boolean,
+  ): Promise<{ classified: ClassifiedFailure; poolAvailability: PoolAvailabilityHint }> {
+    let errorInfo: ProviderErrorSnapshot | null = null;
+    let rejectedReason: string | null = null;
+    let rateLimits: RateLimitSnapshot | null = null;
+    let message = fallbackMessage;
+    let requestId: string | null = null;
+    try {
+      const rows = await bb.sdk.threads.events.list({
+        threadId,
+        types: ["provider/error", "client/turn/rejected", "provider/rateLimits/updated", "system/error", "client/turn/requested"],
+        order: "desc",
+        limit: "20",
+        afterSeq: String(afterSeq),
+      });
+      for (const row of rows) {
+        const data = row.data as Record<string, unknown>;
+        if (row.type === "provider/error" && errorInfo === null) {
+          const info = data.errorInfo as { category?: unknown; providerCode?: unknown; httpStatusCode?: unknown } | undefined;
+          if (info && typeof info.category === "string") {
+            errorInfo = {
+              category: info.category,
+              providerCode: typeof info.providerCode === "string" ? info.providerCode : null,
+              httpStatusCode: typeof info.httpStatusCode === "number" ? info.httpStatusCode : null,
+            };
+          }
+          if (typeof data.message === "string" && data.message.trim()) message = data.message.trim();
+        } else if (row.type === "client/turn/rejected" && rejectedReason === null) {
+          if (typeof data.reason === "string") rejectedReason = data.reason;
+        } else if (row.type === "provider/rateLimits/updated" && rateLimits === null) {
+          const rl = data.rateLimits as { status?: unknown; kind?: unknown; windows?: unknown } | undefined;
+          if (rl && typeof rl.status === "string" && typeof rl.kind === "string" && Array.isArray(rl.windows)) {
+            rateLimits = {
+              status: rl.status,
+              kind: rl.kind,
+              windows: rl.windows.map((window) => {
+                const w = window as { status?: unknown; resetsAtMs?: unknown };
+                return {
+                  status: typeof w.status === "string" ? w.status : "unknown",
+                  resetsAtMs: typeof w.resetsAtMs === "number" ? w.resetsAtMs : null,
+                };
+              }),
+            };
+          }
+        } else if (row.type === "system/error" && message === fallbackMessage) {
+          if (typeof data.message === "string" && data.message.trim()) message = data.message.trim();
+        } else if (row.type === "client/turn/requested" && requestId === null) {
+          if (typeof data.requestId === "string" && data.requestId.length > 0) requestId = data.requestId;
+        }
+      }
+    } catch {
+      // Fall back to the error message we already have.
+    }
+    const classified = classifyReviewerFailure({ errorInfo, rejectedReason, rateLimits, timedOut, message });
+    let poolAvailability: PoolAvailabilityHint = { kind: "not-routed" };
+    if (classified.kind === "rate-limit" && requestId !== null) {
+      poolAvailability = await queryPoolRetryAvailability(threadId, requestId);
+    }
+    return { classified, poolAvailability };
+  }
+
   /** Waits for a turn that finished after `afterSeq` and returns its last agent message. */
   async function waitForAnswer(
     threadId: string,
@@ -953,6 +1353,13 @@ export default async function plugin(bb: BbPluginApi) {
       const newestFirst = [...rows].reverse().filter((row) => started !== undefined && row.seq > started.seq);
       const completed = newestFirst.find((row) => row.type === "turn/completed");
       if (completed) {
+        const completedData = completed.data as { status?: unknown; error?: { message?: unknown } };
+        if (completedData.status === "failed") {
+          const msg = typeof completedData.error?.message === "string" && completedData.error.message.trim()
+            ? completedData.error.message.trim()
+            : `${label} reviewer turn failed`;
+          throw new ReviewerTurnError(msg);
+        }
         const message = newestFirst.find(
           (row) => row.type === "item/completed" && row.seq < completed.seq && (row.data as { item?: { type?: string } }).item?.type === "agentMessage",
         );
@@ -960,11 +1367,11 @@ export default async function plugin(bb: BbPluginApi) {
         if (typeof text === "string" && text.trim()) {
           return { text, turnStartedAt: started?.createdAt ?? null };
         }
-        throw new Error(`${label} reviewer finished without an answer`);
+        throw new ReviewerTurnError(`${label} reviewer finished without an answer`);
       }
       const current = await bb.sdk.threads.get({ threadId });
-      if (current.status === "error") throw new Error(`${label} reviewer thread failed`);
-      if (Date.now() > deadline) throw new Error(`${label} reviewer gave no answer in time`);
+      if (current.status === "error") throw new ReviewerTurnError(`${label} reviewer thread failed`);
+      if (Date.now() > deadline) throw new ReviewerTurnError(`${label} reviewer gave no answer in time`, true);
       // Sleep until the next turn ends (bb answers as soon as it does) rather
       // than asking four times a second. A turn that ends is checked above on
       // the next pass; a failed wait falls back to a short pause.
@@ -1144,7 +1551,7 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   /** Closes idle reviewers that are spent, on an old model, over the per-thread limit, or idle too long. */
-  async function trim(ownerId: string | null, currentTarget: string | null = null) {
+  async function trim(ownerId: string | null, allowedTargets: ReadonlySet<string> | null = null) {
     if (disposed) return;
     const now = Date.now();
     const idleMs = limits.idleMinutes * 60_000;
@@ -1157,7 +1564,7 @@ export default async function plugin(bb: BbPluginApi) {
       for (const entry of idle) {
         const stale =
           entry.turns >= WARM_TURNS ||
-          (currentTarget !== null && entry.target !== currentTarget) ||
+          (allowedTargets !== null && !allowedTargets.has(entry.target)) ||
           now - entry.lastUsedAt >= idleMs ||
           kept >= limits.perThread;
         // A review may have taken it while an earlier one was being closed.
@@ -1186,12 +1593,12 @@ export default async function plugin(bb: BbPluginApi) {
     entry: PooledReviewer,
     prompt: string,
     deadline: number,
-    providerId: string,
-    model: string | null,
+    target: ReviewerModelTarget,
     startedAt: number,
     trace: Trace,
     signal: AbortSignal,
-  ) {
+    fallbackIndex: number,
+  ): Promise<{ text: string; afterSeq: number }> {
     const afterSeq = await lastSeq(entry.threadId);
     if (signal.aborted) throw new Cancelled();
     await bb.sdk.threads.send({
@@ -1199,22 +1606,134 @@ export default async function plugin(bb: BbPluginApi) {
       mode: "queue-if-active",
       input: [{ type: "text", text: `${FOLLOW_UP_PREFIX}${prompt}${NO_TOOLS}`, mentions: [] }],
     });
-    const answer = await waitForAnswer(entry.threadId, afterSeq, deadline, providerId, signal);
-    await logTimings(entry.threadId, providerId, model, "warm", startedAt, answer.turnStartedAt, Date.now(), afterSeq, trace);
-    return answer.text;
+    try {
+      const answer = await waitForAnswer(entry.threadId, afterSeq, deadline, target.providerId, signal);
+      await logTimings(entry.threadId, target.providerId, target.model, "warm", startedAt, answer.turnStartedAt, Date.now(), afterSeq, trace, fallbackIndex);
+      return { text: answer.text, afterSeq };
+    } catch (error) {
+      throw Object.assign(error instanceof Error ? error : new Error(String(error)), { afterSeq });
+    }
+  }
+
+  async function runSingleReviewerAttempt(
+    reviewed: ReviewedThread,
+    environmentId: string,
+    target: ReviewerModelTarget,
+    prompt: string,
+    attemptEnd: number,
+    trace: Trace,
+    signal: AbortSignal,
+    fallbackIndex: number,
+  ): Promise<string> {
+    const key = reviewerTargetKey(target);
+    const startedAt = Date.now();
+    const warm = pool.find((entry) => entry.ownerId === reviewed.id && !entry.busy && entry.target === key && entry.turns < WARM_TURNS);
+    if (warm) {
+      warm.busy = true;
+      try {
+        const { text } = await askReviewer(warm, prompt, attemptEnd, target, startedAt, trace, signal, fallbackIndex);
+        warm.turns += 1;
+        warm.lastUsedAt = Date.now();
+        await savePool();
+        return text;
+      } catch (error) {
+        if (signal.aborted) {
+          // After a reload the new plugin owns this thread; leave it alone.
+          if (!disposed) await interruptReviewer(warm);
+          throw error;
+        }
+        const afterSeq = typeof (error as { afterSeq?: unknown })?.afterSeq === "number" ? (error as { afterSeq: number }).afterSeq : 0;
+        const timedOut = error instanceof ReviewerTurnError && error.timedOut;
+        const inspected = await inspectFailedReviewerThread(warm.threadId, afterSeq, errorText(error), timedOut);
+        bb.log.warn(`warm reviewer (${formatReviewerTarget(target)}) failed [${inspected.classified.kind}]: ${inspected.classified.reason}`);
+        await dropReviewer(warm);
+        if (!inspected.classified.retryWarmAsCold || Date.now() >= attemptEnd) {
+          throw new AttemptFailedError({
+            classified: inspected.classified,
+            poolAvailability: inspected.poolAvailability,
+            target,
+            ms: Date.now() - startedAt,
+          });
+        }
+      } finally {
+        warm.busy = false;
+      }
+    }
+    if (signal.aborted) throw new Cancelled();
+    const coldStartedAt = Date.now();
+    let reviewer: { id: string };
+    try {
+      reviewer = await bb.sdk.threads.spawn({
+        projectId: reviewed.projectId,
+        providerId: target.providerId,
+        ...(target.model ? { model: target.model } : {}),
+        ...(target.reasoningLevel ? { reasoningLevel: target.reasoningLevel as never } : {}),
+        origin: "plugin",
+        originPluginId: PLUGIN_ID,
+        visibility: "hidden",
+        lifecycleOwnerThreadId: reviewed.id,
+        parentNotifications: "off",
+        permissionMode: "accept-edits",
+        title: "Approval review",
+        environment: { type: "reuse", environmentId },
+        prompt: `${prompt}${NO_TOOLS}`,
+      });
+    } catch (error) {
+      if (signal.aborted) throw new Cancelled();
+      const classified = classifyReviewerFailure({ message: errorText(error) });
+      throw new AttemptFailedError({
+        classified,
+        poolAvailability: { kind: "not-routed" },
+        target,
+        ms: Date.now() - coldStartedAt,
+      });
+    }
+    const entry: PooledReviewer = { threadId: reviewer.id, ownerId: reviewed.id, target: key, turns: 0, lastUsedAt: Date.now(), busy: true };
+    pool.push(entry);
+    await savePool();
+    try {
+      const answer = await waitForAnswer(reviewer.id, 0, Date.now() + Math.max(1000, attemptEnd - Date.now()), target.providerId, signal);
+      entry.turns = 1;
+      entry.lastUsedAt = Date.now();
+      await savePool();
+      await logTimings(reviewer.id, target.providerId, target.model, "cold", coldStartedAt, answer.turnStartedAt, Date.now(), 0, trace, fallbackIndex);
+      return answer.text;
+    } catch (error) {
+      if (disposed) {
+        // The new plugin owns the pool now; leave the thread alone.
+        throw error;
+      }
+      if (signal.aborted) {
+        await interruptReviewer(entry);
+        throw error;
+      }
+      const timedOut = error instanceof ReviewerTurnError && error.timedOut;
+      const inspected = await inspectFailedReviewerThread(entry.threadId, 0, errorText(error), timedOut);
+      // Delete the failed hidden thread after inspecting its events so provider-retry never re-runs it in the background.
+      await dropReviewer(entry);
+      throw new AttemptFailedError({
+        classified: inspected.classified,
+        poolAvailability: inspected.poolAvailability,
+        target,
+        ms: Date.now() - coldStartedAt,
+      });
+    } finally {
+      entry.busy = false;
+    }
   }
 
   async function runBbReviewer(
     reviewed: ReviewedThread,
-    providerId: string,
-    model: string | null,
-    reasoningLevel: string | null,
+    interactionId: string,
+    headline: string,
+    chain: readonly ReviewerModelTarget[],
     prompt: string,
     timeoutSeconds: number,
     trace: Trace,
     signal: AbortSignal,
-  ): Promise<string> {
+  ): Promise<{ text: string; target: ReviewerModelTarget; fallbackIndex: number }> {
     if (!reviewed.environmentId) throw new Error("the reviewed thread has no environment to run the reviewer in");
+    if (chain.length === 0) throw new Error("no reviewer model configured");
     const environmentId = reviewed.environmentId;
     const requestedAt = Date.now();
     const deadline = requestedAt + timeoutSeconds * 1000;
@@ -1229,69 +1748,146 @@ export default async function plugin(bb: BbPluginApi) {
     }
     const queuedMs = Date.now() - requestedAt;
     if (queuedMs >= 100) trace.steps.push({ stage: "queue", result: "waited", ms: queuedMs, detail: { running, waiting: waiters.length } });
-    const target = `${providerId}|${model ?? ""}|${reasoningLevel ?? ""}`;
+
+    const [hostId, providerHealth, poolStatusSnapshot] = await Promise.all([
+      hostIdForEnvironment(environmentId),
+      readProviderHealth(environmentId),
+      readAccountPoolStatus(),
+    ]);
+
+    const now = Date.now();
+    interface CandidatePlan {
+      target: ReviewerModelTarget;
+      fallbackIndex: number;
+      routedByPool: boolean;
+    }
+    const eligible: CandidatePlan[] = [];
+    const cooledDown: { plan: CandidatePlan; until: number }[] = [];
+    const skippedReasons: string[] = [];
+
+    for (let fallbackIndex = 0; fallbackIndex < chain.length; fallbackIndex += 1) {
+      const target = chain[fallbackIndex]!;
+      const health = providerHealth.get(target.providerId);
+      if (health && isProviderUnhealthy(health.status)) {
+        const reason = health.statusMessage || `${target.providerId} is ${health.status.replace(/_/g, " ")}`;
+        skippedReasons.push(`${formatReviewerTarget(target)}: ${reason}`);
+        trace.steps.push({
+          stage: "reviewer",
+          result: "skipped-unhealthy",
+          detail: { providerId: target.providerId, model: target.model, fallbackIndex, status: health.status, error: reason.slice(0, 200) },
+        });
+        continue;
+      }
+      const poolCheck = poolStatusSnapshot ? isPoolProviderExhausted(poolStatusSnapshot, target.providerId, target.model, now) : null;
+      const routedByPool = poolCheck?.routed ?? false;
+      if (poolCheck?.routed && !poolCheck.exhausted) {
+        // Account Pooler reports a usable account again — clear any stale pool cooldown early.
+        clearTargetCooldowns(target, hostId, true);
+      }
+      if (poolCheck?.routed && poolCheck.exhausted) {
+        const reason = poolCheck.reason ?? "Account Pooler exhausted";
+        skippedReasons.push(`${formatReviewerTarget(target)}: ${reason}`);
+        trace.steps.push({
+          stage: "reviewer",
+          result: "skipped-pool-exhausted",
+          detail: { providerId: target.providerId, model: target.model, fallbackIndex, retryAt: poolCheck.retryAtMs, error: reason },
+        });
+        cooledDown.push({ plan: { target, fallbackIndex, routedByPool: true }, until: poolCheck.retryAtMs ?? now + 60_000 });
+        continue;
+      }
+      const cd = findCooldown(target, hostId, routedByPool, now);
+      if (cd) {
+        skippedReasons.push(`${formatReviewerTarget(target)}: paused (${cd.kind})`);
+        trace.steps.push({
+          stage: "reviewer",
+          result: "skipped-cooldown",
+          detail: { providerId: target.providerId, model: target.model, fallbackIndex, failureKind: cd.kind, until: cd.until, error: cd.reason },
+        });
+        cooledDown.push({ plan: { target, fallbackIndex, routedByPool }, until: cd.until });
+        continue;
+      }
+      eligible.push({ target, fallbackIndex, routedByPool });
+    }
+
+    // If every candidate is in cooldown, probe the one recovering soonest so stale cooldowns cannot deadlock reviews.
+    const toTry: CandidatePlan[] =
+      eligible.length > 0
+        ? eligible
+        : cooledDown.length > 0
+          ? [cooledDown.sort((left, right) => left.until - right.until)[0]!.plan]
+          : [];
+
+    const allowedTargets = new Set<string>(chain.map(reviewerTargetKey));
+    let lastError: Error | null = null;
     try {
-      const startedAt = Date.now();
-      const warm = pool.find((entry) => entry.ownerId === reviewed.id && !entry.busy && entry.target === target && entry.turns < WARM_TURNS);
-      if (warm) {
-        warm.busy = true;
+      if (toTry.length === 0) {
+        throw new Error(skippedReasons.length ? `No available reviewer: ${skippedReasons.join("; ")}` : "No available reviewer model");
+      }
+      for (let index = 0; index < toTry.length; index += 1) {
+        const { target, fallbackIndex, routedByPool } = toTry[index]!;
+        if (signal.aborted) throw new Cancelled();
+        const attemptNow = Date.now();
+        if (attemptNow >= deadline) break;
+        const label = fallbackIndex > 0 ? `${formatReviewerTarget(target)} (fallback)` : formatReviewerTarget(target);
+        if (setActive(reviewed.id, interactionId, { headline, startedAt: requestedAt, reviewer: label })) {
+          void syncReviewing(reviewed.id).catch(() => {});
+        }
+        const attemptEnd = attemptDeadline(attemptNow, deadline, toTry.length - index);
         try {
-          const text = await askReviewer(warm, prompt, deadline, providerId, model, startedAt, trace, signal);
-          warm.turns += 1;
-          warm.lastUsedAt = Date.now();
-          await savePool();
-          return text;
+          const text = await runSingleReviewerAttempt(reviewed, environmentId, target, prompt, attemptEnd, trace, signal, fallbackIndex);
+          clearTargetCooldowns(target, hostId, routedByPool);
+          return { text, target, fallbackIndex };
         } catch (error) {
-          if (signal.aborted) {
-            // After a reload the new plugin owns this thread; leave it alone.
-            if (!disposed) await interruptReviewer(warm);
-            throw error;
+          if (signal.aborted || error instanceof Cancelled) throw error;
+          if (error instanceof AttemptFailedError) {
+            const effectiveRouted = error.poolAvailability.kind !== "not-routed" || routedByPool;
+            const cooldownUntil = recordCooldown({
+              target,
+              hostId,
+              classified: error.classified,
+              poolAvailability: error.poolAvailability,
+              routedByPool: effectiveRouted,
+            });
+            if (cooldownUntil !== null) {
+              // Don't keep warm threads for models we just put into cooldown.
+              allowedTargets.delete(reviewerTargetKey(target));
+            }
+            if (effectiveRouted && error.classified.kind === "rate-limit") {
+              accountPoolCache = null;
+            }
+            trace.steps.push({
+              stage: "reviewer",
+              result: "failed",
+              ms: error.ms,
+              detail: {
+                providerId: target.providerId,
+                model: target.model,
+                fallbackIndex,
+                failureKind: error.classified.kind,
+                error: error.classified.reason.slice(0, 300),
+                cooldownUntil,
+                poolAvailability: error.poolAvailability.kind,
+              },
+            });
+            bb.log.warn(
+              `reviewer ${formatReviewerTarget(target)} failed (${error.classified.kind}${index + 1 < toTry.length ? ", trying next fallback" : ""}): ${error.classified.reason}`,
+            );
+            lastError = error;
+            continue;
           }
-          bb.log.warn(`warm reviewer failed, starting a new one: ${errorText(error)}`);
-          await dropReviewer(warm);
-          if (Date.now() >= deadline) throw error;
-        } finally {
-          warm.busy = false;
+          lastError = error instanceof Error ? error : new Error(String(error));
+          throw lastError;
         }
       }
-      if (signal.aborted) throw new Cancelled();
-      const reviewer = await bb.sdk.threads.spawn({
-        projectId: reviewed.projectId,
-        providerId,
-        ...(model ? { model } : {}),
-        ...(reasoningLevel ? { reasoningLevel: reasoningLevel as never } : {}),
-        origin: "plugin",
-        originPluginId: PLUGIN_ID,
-        visibility: "hidden",
-        lifecycleOwnerThreadId: reviewed.id,
-        parentNotifications: "off",
-        permissionMode: "accept-edits",
-        title: "Approval review",
-        environment: { type: "reuse", environmentId },
-        prompt: `${prompt}${NO_TOOLS}`,
-      });
-      const entry: PooledReviewer = { threadId: reviewer.id, ownerId: reviewed.id, target, turns: 0, lastUsedAt: Date.now(), busy: true };
-      pool.push(entry);
-      await savePool();
-      try {
-        const answer = await waitForAnswer(reviewer.id, 0, Date.now() + Math.max(1000, deadline - Date.now()), providerId, signal);
-        entry.turns = 1;
-        entry.lastUsedAt = Date.now();
-        await savePool();
-        await logTimings(reviewer.id, providerId, model, "cold", startedAt, answer.turnStartedAt, Date.now(), 0, trace);
-        return answer.text;
-      } catch (error) {
-        if (disposed) {
-          // The new plugin owns the pool now; leave the thread alone.
-        } else if (signal.aborted) await interruptReviewer(entry);
-        else await dropReviewer(entry);
-        throw error;
-      } finally {
-        entry.busy = false;
-      }
+      throw lastError ?? new Error("Every configured reviewer model failed");
     } finally {
       release();
-      await trim(reviewed.id, target).catch(() => {});
+      // Drop any warm thread for targets currently in cooldown too.
+      for (const target of chain) {
+        const routed = poolStatusSnapshot ? isPoolProviderExhausted(poolStatusSnapshot, target.providerId, target.model, Date.now()).routed : false;
+        if (findCooldown(target, hostId, routed)) allowedTargets.delete(reviewerTargetKey(target));
+      }
+      await trim(reviewed.id, allowedTargets).catch(() => {});
     }
   }
 
@@ -1382,6 +1978,7 @@ export default async function plugin(bb: BbPluginApi) {
     answeredAt: number,
     afterSeq: number,
     trace: Trace,
+    fallbackIndex = 0,
   ) {
     try {
       const rows = await bb.sdk.threads.events.list({
@@ -1400,6 +1997,7 @@ export default async function plugin(bb: BbPluginApi) {
           providerId,
           model,
           kind,
+          fallbackIndex,
           turnStartedMs: turnStartedAt === null ? null : turnStartedAt - startedAt,
           tokens: last ? { total: last.totalTokens, cacheRead: last.cacheReadInputTokens, cacheWrite: last.cacheWriteInputTokens, output: last.outputTokens } : null,
         },
@@ -1407,7 +2005,9 @@ export default async function plugin(bb: BbPluginApi) {
       bb.log.info(
         `review timings ${JSON.stringify({
           providerId,
+          model,
           kind,
+          fallbackIndex,
           turnStartedMs: turnStartedAt === null ? null : turnStartedAt - startedAt,
           answerMs: answeredAt - startedAt,
           tokens: last
@@ -1423,6 +2023,8 @@ export default async function plugin(bb: BbPluginApi) {
   async function decide(
     request: RequestSummary,
     reviewed: ReviewedThread,
+    interactionId: string,
+    headline: string,
     context: {
       providerId: string;
       threadTitle: string | null;
@@ -1498,16 +2100,26 @@ export default async function plugin(bb: BbPluginApi) {
     trace.reviewerPrompt = prompt;
     bb.log.info(`review prompt: ${prompt.length} chars, ${messages.length} user messages, ${precedents.similar.length} precedents`);
     try {
-      const target =
+      const primary: ReviewerModelTarget =
         choice.kind === "model"
           ? { providerId: choice.providerId, model: choice.model, reasoningLevel: choice.reasoningLevel ?? null }
           : { providerId: reviewed.providerId, model: context.threadModel, reasoningLevel: context.threadReasoningLevel };
-      const output = await runBbReviewer(reviewed, target.providerId, target.model, target.reasoningLevel, prompt, config.timeoutSeconds, trace, signal);
+      const chain = buildReviewerChain(
+        primary,
+        config.fallbackReviewers.map((entry) => ({
+          providerId: entry.providerId,
+          model: entry.model,
+          reasoningLevel: entry.reasoningLevel ?? null,
+        })),
+      );
+      const { text: output } = await runBbReviewer(reviewed, interactionId, headline, chain, prompt, config.timeoutSeconds, trace, signal);
       return { ...parseVerdict(output), by: "model" };
     } catch (error) {
       if (signal.aborted) throw new Cancelled();
       bb.log.warn(`reviewer failed: ${errorText(error)}`);
-      trace.steps.push({ stage: "reviewer", result: "error", detail: { error: errorText(error).slice(0, 300) } });
+      if (!trace.steps.some((step) => step.stage === "reviewer" && (step.result === "failed" || step.result.startsWith("skipped-")))) {
+        trace.steps.push({ stage: "reviewer", result: "error", detail: { error: errorText(error).slice(0, 300) } });
+      }
       return { decision: "ask", by: "error", reason: errorText(error).slice(0, 300) };
     }
   }
@@ -1575,6 +2187,8 @@ export default async function plugin(bb: BbPluginApi) {
       verdict = await decide(
         request,
         thread,
+        interaction.id,
+        headline,
         {
           providerId: thread.providerId,
           threadTitle: thread.title,
@@ -1700,8 +2314,30 @@ export default async function plugin(bb: BbPluginApi) {
     const detail = (step.detail ?? {}) as Record<string, unknown>;
     if (step.stage === "pre-screen" && typeof detail.needsHuman === "number") return `p=${detail.needsHuman.toFixed(2)} vs ${detail.threshold}`;
     if (step.stage === "pre-screen" && typeof detail.error === "string") return detail.error;
-    if (step.stage === "reviewer" && typeof detail.kind === "string") return `${detail.kind}${typeof detail.model === "string" ? ` · ${detail.model}` : ""}`;
-    if (step.stage === "reviewer" && typeof detail.error === "string") return detail.error;
+    if (step.stage === "reviewer") {
+      const modelLabel = typeof detail.model === "string" ? detail.model : typeof detail.providerId === "string" ? detail.providerId : null;
+      const fallbackTag = typeof detail.fallbackIndex === "number" && detail.fallbackIndex > 0 ? " (fallback)" : "";
+      if (typeof detail.kind === "string") {
+        return `${detail.kind}${modelLabel ? ` · ${modelLabel}` : ""}${fallbackTag}`;
+      }
+      if (step.result === "failed") {
+        const kind = typeof detail.failureKind === "string" ? ` (${detail.failureKind})` : "";
+        const err = typeof detail.error === "string" ? `: ${detail.error}` : "";
+        return `${modelLabel ?? "model"}${fallbackTag}${kind}${err}`;
+      }
+      if (step.result === "skipped-cooldown") {
+        const kind = typeof detail.failureKind === "string" ? detail.failureKind : "paused";
+        return `${modelLabel ?? "model"}${fallbackTag} (${kind})`;
+      }
+      if (step.result === "skipped-pool-exhausted") {
+        return `${modelLabel ?? "model"}${fallbackTag} (Account Pooler exhausted)`;
+      }
+      if (step.result === "skipped-unhealthy") {
+        const status = typeof detail.status === "string" ? detail.status.replace(/_/g, " ") : "unavailable";
+        return `${modelLabel ?? "model"}${fallbackTag} (${status})`;
+      }
+      if (typeof detail.error === "string") return detail.error;
+    }
     if (step.stage === "queue" && typeof detail.waiting === "number") return `${detail.running} running, ${detail.waiting} waiting`;
     if (typeof detail.rule === "string") return detail.rule;
     return null;
@@ -1892,6 +2528,7 @@ export default async function plugin(bb: BbPluginApi) {
     reviewer_set: async (choice) => {
       await bb.storage.kv.set(REVIEWER_KEY, choice);
       bb.realtime.publish(REVIEWER_CHANGED, choice);
+      void trimAll();
       return choice;
     },
     providers_get: () => providerRows(),
@@ -1915,6 +2552,8 @@ export default async function plugin(bb: BbPluginApi) {
       await updateConfig({ [list]: [config[list].replace(/\s+$/, ""), line].filter(Boolean).join("\n") });
       return { added: true, rule: line };
     },
+    cooldowns_get: () => activeCooldowns(),
+    cooldowns_reset: (input) => resetCooldowns(input?.key),
   });
 
   const usage = [
@@ -1924,6 +2563,8 @@ export default async function plugin(bb: BbPluginApi) {
     '  bb approval-reviewer check "<command>"                 Which rule, if any, decides a command',
     "  bb approval-reviewer reviewer [<provider>/<model> [<reasoning>] | same-as-thread | rules-only]",
     "                                                         Show or set who reviews, e.g. claude-code/claude-haiku-5-5 low",
+    "  bb approval-reviewer fallback [add <provider>/<model> [<reasoning>] | remove <index|provider/model> | clear | reset] [--json]",
+    "                                                         Show or manage ordered backup reviewer models and active cooldowns",
     "  bb approval-reviewer providers [<provider> manual|auto on|off | <provider> default]",
     "                                                         Where each provider is reviewed: in Ask and Accept edits (manual), and over its own Auto",
     "  bb approval-reviewer history [--thread <id>] [--limit 30] [--json]   Every approval request of a thread: who settled it, why, how long",
@@ -1944,7 +2585,15 @@ export default async function plugin(bb: BbPluginApi) {
       `Permission mode: ${state.permissionMode ?? "unknown"}; thread switch: ${state.override ?? "default"}`,
       `Decisions: ${state.counts.allow} allowed, ${state.counts.deny} denied, ${state.counts.ask} left to the user`,
     ];
-    if (state.reviewing) lines.push(`Reviewing now: ${state.reviewing.headline}`);
+    if (state.reviewing) {
+      lines.push(`Reviewing now: ${state.reviewing.headline}${state.reviewing.reviewer ? ` (${state.reviewing.reviewer})` : ""}`);
+    }
+    const paused = activeCooldowns();
+    if (paused.length > 0) {
+      lines.push(
+        `Paused models: ${paused.map((entry) => `${entry.providerId}${entry.model ? `/${entry.model}` : ""} (${entry.kind} until ${new Date(entry.until).toISOString()})`).join(", ")}`,
+      );
+    }
     for (const entry of state.recent.slice(0, 10)) {
       lines.push(`  ${new Date(entry.at).toISOString()}  ${entry.decision.padEnd(5)} by ${entry.by.padEnd(5)}  ${entry.headline}  — ${entry.reason}`);
     }
@@ -1976,6 +2625,11 @@ export default async function plugin(bb: BbPluginApi) {
         name: "reviewer",
         summary: "Show or set who reviews requests no rule decides",
         usage: "bb approval-reviewer reviewer [<provider>/<model> [<reasoning>] | same-as-thread | rules-only]",
+      },
+      {
+        name: "fallback",
+        summary: "Show or manage ordered backup reviewer models and active cooldowns",
+        usage: "bb approval-reviewer fallback [add <provider>/<model> [<reasoning>] | remove <index|provider/model> | clear | reset] [--json]",
       },
     ],
     async run(argv, ctx) {
@@ -2147,6 +2801,62 @@ export default async function plugin(bb: BbPluginApi) {
           const label = pre.service === "off" ? "off" : `${pre.service} · ${pre.model || "default model"} · allow below ${pre.allowBelow}`;
           return out({ ...pre, keySet: state.keySet }, `Pre-screen: ${label}; key ${state.keySet ? "set" : "not set"}`);
         }
+        case "fallback": {
+          const [action, target, reasoning] = operands;
+          const config = await readConfig();
+          let fallbacks = [...config.fallbackReviewers];
+          if (action === "add") {
+            if (!target) break;
+            const slash = target.indexOf("/");
+            if (slash <= 0 || slash === target.length - 1) break;
+            if (fallbacks.length >= 5) return { exitCode: 1, stderr: "At most 5 fallback models are allowed." };
+            const entry = fallbackReviewerSchema.parse({
+              providerId: target.slice(0, slash),
+              model: target.slice(slash + 1),
+              ...(reasoning ? { reasoningLevel: reasoning } : {}),
+            });
+            const duplicate = fallbacks.some(
+              (item) =>
+                item.providerId === entry.providerId &&
+                item.model === entry.model &&
+                (item.reasoningLevel ?? null) === (entry.reasoningLevel ?? null),
+            );
+            if (!duplicate) {
+              fallbacks = [...fallbacks, entry];
+              await updateConfig({ fallbackReviewers: fallbacks });
+            }
+          } else if (action === "remove") {
+            if (!target) break;
+            const index = /^\d+$/.test(target) ? Number(target) - 1 : -1;
+            if (index >= 0 && index < fallbacks.length) {
+              fallbacks.splice(index, 1);
+            } else {
+              const next = fallbacks.filter((item) => `${item.providerId}/${item.model}` !== target);
+              if (next.length === fallbacks.length) return { exitCode: 1, stderr: `Fallback not found: ${target}` };
+              fallbacks = next;
+            }
+            await updateConfig({ fallbackReviewers: fallbacks });
+          } else if (action === "clear") {
+            fallbacks = [];
+            await updateConfig({ fallbackReviewers: fallbacks });
+          } else if (action === "reset") {
+            resetCooldowns();
+          } else if (action !== undefined && action !== "list") {
+            break;
+          }
+          const paused = activeCooldowns();
+          const lines = [
+            fallbacks.length
+              ? `Fallbacks:\n${fallbacks.map((item, idx) => `  ${idx + 1}. ${item.providerId}/${item.model}${item.reasoningLevel ? ` ${item.reasoningLevel}` : ""}`).join("\n")}`
+              : "Fallbacks: none",
+            ...(paused.length
+              ? [
+                  `Paused:\n${paused.map((entry) => `  ${entry.providerId}${entry.model ? `/${entry.model}` : ""} (${entry.kind}${entry.routedByPool ? ", Account Pooler" : ""}) until ${new Date(entry.until).toISOString()} — ${entry.reason}`).join("\n")}`,
+                ]
+              : []),
+          ];
+          return out({ fallbacks, cooldowns: paused }, lines.join("\n"));
+        }
         case "reviewer": {
           const [target, reasoning] = operands;
           if (target !== undefined) {
@@ -2165,6 +2875,7 @@ export default async function plugin(bb: BbPluginApi) {
             if (next === null) break;
             await bb.storage.kv.set(REVIEWER_KEY, next);
             bb.realtime.publish(REVIEWER_CHANGED, next);
+            void trimAll();
           }
           const choice = await readReviewerChoice();
           const text =

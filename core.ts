@@ -799,3 +799,419 @@ export function summarizeTraces(rows: readonly TraceRow[]) {
     },
   };
 }
+
+// ---------------------------------------------------------------------------
+// Fallback models, error classification, cooldowns and Account Pooler hints.
+
+export interface ReviewerModelTarget {
+  providerId: string;
+  model: string | null;
+  reasoningLevel: string | null;
+}
+
+export function reviewerTargetKey(target: ReviewerModelTarget): string {
+  return `${target.providerId}|${target.model ?? ""}|${target.reasoningLevel ?? ""}`;
+}
+
+export function formatReviewerTarget(target: ReviewerModelTarget): string {
+  return target.model ? `${target.providerId} · ${target.model}` : target.providerId;
+}
+
+/**
+ * Builds the ordered list of reviewer candidates to try: primary first,
+ * followed by configured fallbacks, deduplicated by exact (provider, model, reasoning).
+ */
+export function buildReviewerChain(
+  primary: ReviewerModelTarget,
+  fallbacks: readonly ReviewerModelTarget[],
+): ReviewerModelTarget[] {
+  const chain: ReviewerModelTarget[] = [];
+  const seen = new Set<string>();
+  for (const target of [primary, ...fallbacks]) {
+    if (!target.providerId) continue;
+    const key = reviewerTargetKey(target);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    chain.push(target);
+  }
+  return chain;
+}
+
+export type ReviewerFailureKind = "rate-limit" | "unavailable" | "auth" | "timeout" | "session" | "unknown";
+
+export interface ProviderErrorSnapshot {
+  category: string;
+  providerCode: string | null;
+  httpStatusCode: number | null;
+}
+
+export interface RateLimitWindowSnapshot {
+  status: string;
+  resetsAtMs: number | null;
+}
+
+export interface RateLimitSnapshot {
+  status: string;
+  kind: string;
+  windows: readonly RateLimitWindowSnapshot[];
+}
+
+export interface ReviewerFailureInput {
+  errorInfo?: ProviderErrorSnapshot | null;
+  rejectedReason?: string | null;
+  rateLimits?: RateLimitSnapshot | null;
+  timedOut?: boolean;
+  message?: string | null;
+}
+
+export interface ClassifiedFailure {
+  kind: ReviewerFailureKind;
+  shouldFallback: boolean;
+  /** True when a broken warm thread should get one fresh cold spawn on the same model before falling back. */
+  retryWarmAsCold: boolean;
+  /** Earliest known reset timestamp from the provider's own rate-limit snapshot, if any. */
+  resetsAtMs: number | null;
+  reason: string;
+}
+
+const UNAVAILABLE_CATEGORIES = new Set(["overloaded", "connection-failed", "internal", "stream-disconnected"]);
+const UNAVAILABLE_HTTP = new Set([408, 500, 502, 503, 504, 529]);
+const SESSION_CATEGORIES = new Set(["context-window-exceeded", "thread-rollback-failed", "max-turns"]);
+
+const RATE_LIMIT_TEXT = /\b(429|rate[\s_-]*limit|too many requests|quota[\s_-]*(reached|exceeded)|usage[\s_-]*limit|exhausted|credit[s]?[\s_-]*(depleted|exhausted)|out of (quota|credits|usage))\b/i;
+const AUTH_TEXT = /\b(401|403|unauthorized|unauthenticated|auth_required|not logged in|sign in|session expired|token expired|invalid api key|not installed|unsupported version|provider .* not found|unknown provider)\b/i;
+const UNAVAILABLE_TEXT = /\b(500|502|503|504|529|overloaded|service unavailable|bad gateway|gateway timeout|econnrefused|econnreset|etimedout|enotfound|fetch failed|connection failed|stream disconnected|upstream)\b/i;
+const TIMEOUT_TEXT = /\b(timed out|no answer in time|deadline exceeded)\b/i;
+
+export function blockedWindowResetAtMs(rateLimits: RateLimitSnapshot | null | undefined): number | null {
+  if (!rateLimits || rateLimits.windows.length === 0) return null;
+  const blocked = rateLimits.windows.filter((window) => window.status === "blocked");
+  const relevant = blocked.length > 0 ? blocked : rateLimits.windows;
+  const resets = relevant.map((window) => window.resetsAtMs).filter((value): value is number => typeof value === "number" && Number.isFinite(value));
+  return resets.length > 0 ? Math.max(...resets) : null;
+}
+
+/**
+ * Classifies why a reviewer attempt failed so we know whether to fail over to
+ * the next backup model, whether to skip cold-retry on a broken warm thread,
+ * and how long to cool the failing target down.
+ */
+export function classifyReviewerFailure(input: ReviewerFailureInput): ClassifiedFailure {
+  const message = (input.message ?? "").trim();
+  const info = input.errorInfo ?? null;
+  const resetsAtMs = blockedWindowResetAtMs(input.rateLimits);
+
+  if (input.timedOut) {
+    return {
+      kind: "timeout",
+      shouldFallback: true,
+      retryWarmAsCold: false,
+      resetsAtMs: null,
+      reason: message || "Reviewer timed out",
+    };
+  }
+  if (
+    input.rejectedReason === "rate_limited" ||
+    info?.category === "rate-limit" ||
+    info?.category === "billing" ||
+    info?.category === "budget-exceeded" ||
+    info?.httpStatusCode === 429 ||
+    (input.rateLimits?.status === "blocked" && (info === null || info.category === "unknown"))
+  ) {
+    return {
+      kind: "rate-limit",
+      shouldFallback: true,
+      retryWarmAsCold: false,
+      resetsAtMs,
+      reason: message || "Rate limit or quota reached",
+    };
+  }
+  if (
+    input.rejectedReason === "auth_required" ||
+    info?.category === "unauthorized" ||
+    info?.httpStatusCode === 401 ||
+    info?.httpStatusCode === 403
+  ) {
+    return {
+      kind: "auth",
+      shouldFallback: true,
+      retryWarmAsCold: false,
+      resetsAtMs: null,
+      reason: message || "Authentication or authorization failed",
+    };
+  }
+  if (
+    (info && UNAVAILABLE_CATEGORIES.has(info.category)) ||
+    (info?.httpStatusCode != null && UNAVAILABLE_HTTP.has(info.httpStatusCode))
+  ) {
+    return {
+      kind: "unavailable",
+      shouldFallback: true,
+      retryWarmAsCold: false,
+      resetsAtMs: null,
+      reason: message || `Provider unavailable (${info?.category ?? info?.httpStatusCode})`,
+    };
+  }
+  if (info && SESSION_CATEGORIES.has(info.category)) {
+    return {
+      kind: "session",
+      shouldFallback: true,
+      retryWarmAsCold: true,
+      resetsAtMs: null,
+      reason: message || `Reviewer session error (${info.category})`,
+    };
+  }
+  if (message) {
+    if (RATE_LIMIT_TEXT.test(message)) {
+      return { kind: "rate-limit", shouldFallback: true, retryWarmAsCold: false, resetsAtMs, reason: message };
+    }
+    if (AUTH_TEXT.test(message)) {
+      return { kind: "auth", shouldFallback: true, retryWarmAsCold: false, resetsAtMs: null, reason: message };
+    }
+    if (UNAVAILABLE_TEXT.test(message)) {
+      return { kind: "unavailable", shouldFallback: true, retryWarmAsCold: false, resetsAtMs: null, reason: message };
+    }
+    if (TIMEOUT_TEXT.test(message)) {
+      return { kind: "timeout", shouldFallback: true, retryWarmAsCold: false, resetsAtMs: null, reason: message };
+    }
+  }
+  return {
+    kind: "unknown",
+    shouldFallback: true,
+    retryWarmAsCold: true,
+    resetsAtMs: null,
+    reason: message || "Reviewer failed",
+  };
+}
+
+export type PoolProvider = "claude" | "codex";
+export type PoolModelFamily = "fable" | "sonnet" | "opus" | "haiku" | "other";
+
+export function poolProviderFor(providerId: string): PoolProvider | null {
+  if (providerId === "claude-code") return "claude";
+  if (providerId === "codex") return "codex";
+  return null;
+}
+
+/** Matches Account Pooler's own modelFamily() mapping so family-scoped limits align. */
+export function poolModelFamily(model: string | null): PoolModelFamily {
+  if (!model) return "other";
+  const normalized = model.toLowerCase();
+  if (normalized.includes("fable")) return "fable";
+  if (normalized.includes("sonnet")) return "sonnet";
+  if (normalized.includes("opus")) return "opus";
+  if (normalized.includes("haiku")) return "haiku";
+  return "other";
+}
+
+export interface PoolQuotaWindowSnapshot {
+  utilization: number | null;
+  resetAt: number | null;
+  status: string | null;
+}
+
+export interface PoolAccountSnapshot {
+  id: string;
+  provider: PoolProvider;
+  kind: "oauth" | "api-key";
+  enabled: boolean;
+  status: "disabled" | "ready" | "held" | "exhausted" | "error";
+  error: string | null;
+  heldUntil: number | null;
+  usageRestriction: { reason: string; resetAt: number | null } | null;
+  extraUsage: { status: "allowed" | "rejected" } | null;
+  limitWindows: readonly PoolQuotaWindowSnapshot[];
+  familyWeekly: Record<PoolModelFamily, PoolQuotaWindowSnapshot | null>;
+}
+
+export interface AccountPoolStatusSnapshot {
+  routing: { claude: boolean; codex: boolean };
+  parent: {
+    mode: "proxy" | "isolate";
+    availability: { claude: boolean; codex: boolean };
+  } | null;
+  accounts: readonly PoolAccountSnapshot[];
+}
+
+export interface PoolPreFlightResult {
+  /** Whether Account Pooler currently routes this provider. */
+  routed: boolean;
+  /** True only when Account Pooler routes this provider AND no enabled account can serve this model now. */
+  exhausted: boolean;
+  retryAtMs: number | null;
+  reason: string | null;
+}
+
+function isWindowRefused(window: PoolQuotaWindowSnapshot | null | undefined, now: number): boolean {
+  if (!window) return false;
+  if (window.resetAt !== null && window.resetAt <= now) return false;
+  if (window.status === "rejected") return true;
+  return window.status === null && window.utilization !== null && window.utilization >= 1;
+}
+
+/**
+ * Conservative pre-flight inspection of Account Pooler's status for one model.
+ * Never skips when routing is off, when a parent proxy can serve the provider,
+ * when an API-key account is ready, or when any enabled account has quota or
+ * allowed extra usage.
+ */
+export function isPoolProviderExhausted(
+  status: AccountPoolStatusSnapshot,
+  providerId: string,
+  model: string | null,
+  now: number,
+): PoolPreFlightResult {
+  const provider = poolProviderFor(providerId);
+  if (provider === null || !status.routing[provider]) {
+    return { routed: false, exhausted: false, retryAtMs: null, reason: null };
+  }
+  if (status.parent !== null && status.parent.mode === "proxy") {
+    return status.parent.availability[provider]
+      ? { routed: true, exhausted: false, retryAtMs: null, reason: null }
+      : { routed: false, exhausted: false, retryAtMs: null, reason: null };
+  }
+  const enabled = status.accounts.filter((account) => account.provider === provider && account.enabled);
+  if (enabled.length === 0) {
+    // Account Pooler does not contribute routing when there is no enabled account;
+    // the provider falls back to the host's own login.
+    return { routed: false, exhausted: false, retryAtMs: null, reason: null };
+  }
+  const family = poolModelFamily(model);
+  const recoveryTimes: number[] = [];
+  for (const account of enabled) {
+    if (account.error !== null || account.status === "error" || account.status === "disabled") continue;
+    if (account.usageRestriction !== null && (account.usageRestriction.resetAt === null || account.usageRestriction.resetAt > now)) {
+      if (account.usageRestriction.resetAt !== null) recoveryTimes.push(account.usageRestriction.resetAt);
+      continue;
+    }
+    if (account.heldUntil !== null && account.heldUntil > now) {
+      recoveryTimes.push(account.heldUntil);
+      continue;
+    }
+    if (account.kind === "api-key") {
+      return { routed: true, exhausted: false, retryAtMs: null, reason: null };
+    }
+    if (account.extraUsage?.status === "allowed") {
+      return { routed: true, exhausted: false, retryAtMs: null, reason: null };
+    }
+    const blockingWindows = [...account.limitWindows, account.familyWeekly[family]].filter((window) => isWindowRefused(window, now));
+    if (blockingWindows.length === 0 && account.status !== "exhausted") {
+      return { routed: true, exhausted: false, retryAtMs: null, reason: null };
+    }
+    const resets = blockingWindows.map((window) => window?.resetAt ?? null).filter((value): value is number => value !== null && value > now);
+    if (resets.length > 0) recoveryTimes.push(Math.max(...resets));
+  }
+  return {
+    routed: true,
+    exhausted: true,
+    retryAtMs: recoveryTimes.length > 0 ? Math.min(...recoveryTimes) : null,
+    reason: `All enabled Account Pooler ${provider} accounts are exhausted or unavailable`,
+  };
+}
+
+export type PoolAvailabilityHint =
+  | { kind: "not-routed" }
+  | { kind: "ready" }
+  | { kind: "blocked"; retryAt: number }
+  | { kind: "unavailable"; reason: string };
+
+/**
+ * Cooldown key granularity:
+ * - Account Pooler routed models share quota across all hosts, scoped by model family (or provider for auth).
+ * - Local / non-pool providers are scoped per host: provider-wide for auth, per-model for rate-limit/unavailable
+ *   so sibling models (e.g. Gemini vs Claude in Antigravity) stay available.
+ */
+export function cooldownKey(args: {
+  target: ReviewerModelTarget;
+  hostId: string | null;
+  scope: "model" | "auth";
+  routedByPool: boolean;
+}): string {
+  if (args.routedByPool) {
+    return args.scope === "auth"
+      ? `pool:${args.target.providerId}:auth`
+      : `pool:${args.target.providerId}:${poolModelFamily(args.target.model)}`;
+  }
+  const host = args.hostId ? `host:${args.hostId}` : "host:default";
+  return args.scope === "auth"
+    ? `${host}:${args.target.providerId}:auth`
+    : `${host}:${args.target.providerId}:${args.target.model ?? "*"}`;
+}
+
+/** Keys checked before attempting a target: both its model-level and provider-auth-level cooldowns. */
+export function candidateCooldownKeys(target: ReviewerModelTarget, hostId: string | null, routedByPool: boolean): string[] {
+  return [
+    cooldownKey({ target, hostId, scope: "auth", routedByPool }),
+    cooldownKey({ target, hostId, scope: "model", routedByPool }),
+  ];
+}
+
+export const COOLDOWN_LIMITS = {
+  maxMs: 6 * 3_600_000,
+  rateLimitBufferMs: 15_000,
+  rateLimitBackoffMs: [5 * 60_000, 15 * 60_000, 30 * 60_000] as readonly number[],
+  poolReadyMs: 15_000,
+  unavailableMs: [60_000, 2 * 60_000, 5 * 60_000] as readonly number[],
+  timeoutMs: [60_000, 2 * 60_000] as readonly number[],
+  authMs: 10 * 60_000,
+  unknownMs: 60_000,
+} as const;
+
+function pickBackoff(table: readonly number[], streak: number): number {
+  const index = Math.max(0, Math.min(table.length - 1, streak));
+  return table[index]!;
+}
+
+/**
+ * Computes the timestamp until which a failed target should be cooled down,
+ * or null when no cooldown should be recorded (e.g. a broken warm session).
+ */
+export function computeCooldownUntil(args: {
+  failure: ClassifiedFailure;
+  poolAvailability?: PoolAvailabilityHint | null;
+  now: number;
+  consecutiveFailures: number;
+}): number | null {
+  const { failure, poolAvailability, now, consecutiveFailures } = args;
+  if (failure.kind === "session") return null;
+  const cap = now + COOLDOWN_LIMITS.maxMs;
+  if (failure.kind === "rate-limit") {
+    if (poolAvailability && poolAvailability.kind !== "not-routed") {
+      if (poolAvailability.kind === "ready") return now + COOLDOWN_LIMITS.poolReadyMs;
+      if (poolAvailability.kind === "blocked" && poolAvailability.retryAt > now) {
+        return Math.min(poolAvailability.retryAt + COOLDOWN_LIMITS.rateLimitBufferMs, cap);
+      }
+      if (poolAvailability.kind === "unavailable") {
+        if (poolAvailability.reason === "authentication" || poolAvailability.reason === "no-enabled-account") {
+          return now + COOLDOWN_LIMITS.authMs;
+        }
+        return now + pickBackoff(COOLDOWN_LIMITS.rateLimitBackoffMs, consecutiveFailures);
+      }
+    }
+    if (failure.resetsAtMs !== null && failure.resetsAtMs > now) {
+      return Math.min(failure.resetsAtMs + COOLDOWN_LIMITS.rateLimitBufferMs, cap);
+    }
+    return now + pickBackoff(COOLDOWN_LIMITS.rateLimitBackoffMs, consecutiveFailures);
+  }
+  if (failure.kind === "auth") return now + COOLDOWN_LIMITS.authMs;
+  if (failure.kind === "unavailable") return now + pickBackoff(COOLDOWN_LIMITS.unavailableMs, consecutiveFailures);
+  if (failure.kind === "timeout") return now + pickBackoff(COOLDOWN_LIMITS.timeoutMs, consecutiveFailures);
+  return now + COOLDOWN_LIMITS.unknownMs;
+}
+
+/**
+ * Splits the remaining review deadline across attempts so one hanging model
+ * cannot consume the whole budget when fallback models are waiting behind it.
+ */
+export function attemptDeadline(now: number, overallDeadline: number, remainingCandidates: number): number {
+  const remaining = Math.max(0, overallDeadline - now);
+  if (remainingCandidates <= 1) return overallDeadline;
+  const share = Math.max(15_000, Math.floor(remaining * 0.6));
+  return now + Math.min(remaining, share);
+}
+
+const UNHEALTHY_PROVIDER_STATUSES = new Set(["not_installed", "unauthenticated", "expired", "unsupported_version"]);
+
+export function isProviderUnhealthy(status: string | null | undefined): boolean {
+  return typeof status === "string" && UNHEALTHY_PROVIDER_STATUSES.has(status);
+}

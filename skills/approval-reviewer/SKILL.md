@@ -28,6 +28,7 @@ bb approval-reviewer status [--thread <id>] [--json]   # active?, why, recent de
 bb approval-reviewer on|off|default [--thread <id>]    # per-thread switch
 bb approval-reviewer check "<command>"                 # which rule decides a command
 bb approval-reviewer reviewer [<provider>/<model> [<reasoning>] | same-as-thread | rules-only]
+bb approval-reviewer fallback [add <provider>/<model> [<reasoning>] | remove <index|provider/model> | clear | reset] [--json]
 bb approval-reviewer providers [<provider> manual|auto on|off | <provider> default]
                                                        # where each provider is reviewed
 bb approval-reviewer pre-screen [off|<service> [<model>|default]] [--below 0.05]
@@ -55,7 +56,13 @@ Without `--thread` the current thread (`BB_THREAD_ID`) is used.
    run as a hidden, short-lived thread titled "Approval review" on the
    reviewed thread's machine and deleted afterwards. The plugin's Reviewer
    settings (or `bb approval-reviewer reviewer`) pick another BB provider and
-   model, the reviewed thread's own model, or rules only.
+   model, the reviewed thread's own model, or rules only. You can also list up
+   to 5 ordered fallback models (`bb approval-reviewer fallback` or "Fallback
+   models" in settings): if the primary hits a rate limit, auth error, outage
+   or timeout, the reviewer fails over to the next backup and pauses the failed
+   target until its reset time (using Account Pooler's recovery time when a
+   provider is routed through Account Pooler, so Account Pooler's own accounts
+   are tried first).
    The model sees the user's latest message, the start of the first one, and
    from the others only sentences about this action or about permission, in
    English or Russian (synonyms such as push / пуш, delete / удал, deploy /

@@ -8,8 +8,8 @@ import {
   useRpc,
   type ExperimentalProviderModelPickerValue,
 } from "@get-bb/plugin-sdk/app";
-import type { ConfigState, PoolStatus, ProviderRow, ReviewerChoice, ReviewerConfig, RuleCheck, rpcContract } from "./server";
-import { normalizeRule } from "./core";
+import type { ConfigState, CooldownInfo, FallbackReviewer, PoolStatus, ProviderRow, ReviewerChoice, ReviewerConfig, RuleCheck, rpcContract } from "./server";
+import { normalizeRule, poolModelFamily } from "./core";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { Input } from "@/components/ui/input";
@@ -19,6 +19,7 @@ const REVIEWER_CHANGED = "approval-reviewer:reviewer";
 const PROVIDERS_CHANGED = "approval-reviewer:providers";
 const CONFIG_CHANGED = "approval-reviewer:config";
 const POOL_CHANGED = "approval-reviewer:pool";
+const COOLDOWNS_CHANGED = "approval-reviewer:cooldowns";
 
 function errorText(cause: unknown): string {
   return cause instanceof Error ? cause.message : String(cause);
@@ -239,6 +240,90 @@ const CHOICES: { kind: ChoiceKind; title: string; detail: string }[] = [
 ];
 
 const FALLBACK_MODEL: ExperimentalProviderModelPickerValue = { providerId: "claude-code", model: "claude-haiku-5-5", reasoningLevel: "low" };
+const SECONDARY_FALLBACK_MODEL: FallbackReviewer = { providerId: "codex", model: "gpt-5.4-mini", reasoningLevel: "low" };
+const MAX_FALLBACKS = 5;
+
+function formatRemaining(until: number, now: number): string {
+  const sec = Math.max(1, Math.ceil((until - now) / 1000));
+  if (sec < 60) return `${sec}s`;
+  const min = Math.ceil(sec / 60);
+  if (min < 60) return `${min}m`;
+  const hours = Math.floor(min / 60);
+  const rem = min % 60;
+  return rem > 0 ? `${hours}h ${rem}m` : `${hours}h`;
+}
+
+function matchingCooldown(cooldowns: readonly CooldownInfo[], providerId: string, model: string): CooldownInfo | null {
+  return (
+    cooldowns.find(
+      (entry) =>
+        entry.providerId === providerId &&
+        (entry.model === null ||
+          entry.model === model ||
+          (entry.routedByPool && poolModelFamily(entry.model) === poolModelFamily(model))),
+    ) ?? null
+  );
+}
+
+function useCooldowns() {
+  const rpc = useRpc<typeof rpcContract>();
+  const [cooldowns, setCooldowns] = useState<CooldownInfo[]>([]);
+  const [now, setNow] = useState(() => Date.now());
+  const load = useCallback(() => {
+    rpc.call("cooldowns_get", null).then(
+      (next) => {
+        setCooldowns(next);
+        setNow(Date.now());
+      },
+      () => {},
+    );
+  }, [rpc]);
+  useEffect(load, [load]);
+  useRealtime(COOLDOWNS_CHANGED, load);
+  useEffect(() => {
+    if (cooldowns.length === 0) return;
+    const timer = setInterval(() => {
+      const current = Date.now();
+      setNow(current);
+      if (cooldowns.some((entry) => entry.until <= current)) load();
+    }, 15_000);
+    return () => clearInterval(timer);
+  }, [cooldowns, load]);
+  const reset = useCallback(
+    (key?: string) => {
+      rpc.call("cooldowns_reset", key ? { key } : null).then(
+        (next) => {
+          setCooldowns(next);
+          setNow(Date.now());
+        },
+        () => {},
+      );
+    },
+    [rpc],
+  );
+  return { cooldowns, now, reset };
+}
+
+function CooldownBadge({ entry, now, onReset }: { entry: CooldownInfo; now: number; onReset: (key: string) => void }) {
+  return (
+    <span
+      title={`${entry.reason}${entry.routedByPool ? " (Account Pooler)" : ""}`}
+      className="inline-flex items-center gap-1.5 rounded-full border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 text-[11px] text-amber-600 dark:text-amber-400"
+    >
+      <span>
+        paused · {entry.kind} · {formatRemaining(entry.until, now)}
+      </span>
+      <button
+        type="button"
+        onClick={() => onReset(entry.key)}
+        className="underline underline-offset-2 hover:text-foreground"
+        title="Clear pause and try this model again on the next review"
+      >
+        retry
+      </button>
+    </span>
+  );
+}
 
 /** Known decision models per service, offered as suggestions; any id can be typed. */
 const MODEL_SUGGESTIONS: Record<string, string[]> = {
@@ -253,6 +338,7 @@ export function ReviewerSection() {
   const [choice, setChoice] = useState<ReviewerChoice | null>(null);
   const [lastModel, setLastModel] = useState<ExperimentalProviderModelPickerValue>(FALLBACK_MODEL);
   const [error, setError] = useState<string | null>(null);
+  const { cooldowns, now, reset } = useCooldowns();
 
   const load = useCallback(() => {
     rpc.call("reviewer_get", null).then(
@@ -281,6 +367,8 @@ export function ReviewerSection() {
   };
 
   if (choice === null) return <div className="text-sm text-muted-foreground">{error ?? "Loading…"}</div>;
+
+  const primaryCooldown = choice.kind === "model" ? matchingCooldown(cooldowns, choice.providerId, choice.model) : null;
 
   return (
     <div className="flex flex-col gap-4">
@@ -331,6 +419,7 @@ export function ReviewerSection() {
                 save({ kind: "model", providerId: next.providerId, model: next.model, reasoningLevel: next.reasoningLevel });
               }}
             />
+            {primaryCooldown ? <CooldownBadge entry={primaryCooldown} now={now} onReset={reset} /> : null}
           </div>
         ) : null}
         {choice.kind !== "rules-only" ? (
@@ -340,7 +429,147 @@ export function ReviewerSection() {
         ) : null}
         <ErrorLine error={error} />
       </div>
+      {choice.kind !== "rules-only" ? (
+        <FallbackModels primary={choice.kind === "model" ? choice : null} cooldowns={cooldowns} now={now} onResetCooldown={reset} />
+      ) : null}
       {choice.kind !== "rules-only" ? <PreScreen /> : null}
+    </div>
+  );
+}
+
+function FallbackModels({
+  primary,
+  cooldowns,
+  now,
+  onResetCooldown,
+}: {
+  primary: { providerId: string; model: string } | null;
+  cooldowns: readonly CooldownInfo[];
+  now: number;
+  onResetCooldown: (key?: string) => void;
+}) {
+  const { state, error, save } = useConfig();
+  if (state === null) return null;
+  const fallbacks = state.config.fallbackReviewers;
+
+  const commit = (next: FallbackReviewer[]) => {
+    void save({ fallbackReviewers: next });
+  };
+
+  const add = () => {
+    if (fallbacks.length >= MAX_FALLBACKS) return;
+    const candidate: FallbackReviewer =
+      primary?.providerId === "claude-code" && !fallbacks.some((entry) => entry.providerId === "codex")
+        ? SECONDARY_FALLBACK_MODEL
+        : { providerId: FALLBACK_MODEL.providerId, model: FALLBACK_MODEL.model, reasoningLevel: FALLBACK_MODEL.reasoningLevel };
+    commit([...fallbacks, candidate]);
+  };
+
+  const update = (index: number, next: ExperimentalProviderModelPickerValue) => {
+    const copy = [...fallbacks];
+    copy[index] = {
+      providerId: next.providerId,
+      model: next.model,
+      ...(next.reasoningLevel ? { reasoningLevel: next.reasoningLevel } : {}),
+    };
+    commit(copy);
+  };
+
+  const move = (index: number, delta: -1 | 1) => {
+    const target = index + delta;
+    if (target < 0 || target >= fallbacks.length) return;
+    const copy = [...fallbacks];
+    [copy[index], copy[target]] = [copy[target]!, copy[index]!];
+    commit(copy);
+  };
+
+  const remove = (index: number) => {
+    commit(fallbacks.filter((_, idx) => idx !== index));
+  };
+
+  const rowButton =
+    "inline-flex size-7 items-center justify-center rounded border border-border text-xs text-muted-foreground hover:bg-foreground/10 hover:text-foreground disabled:opacity-30 disabled:hover:bg-transparent";
+
+  return (
+    <div className="flex flex-col gap-3 rounded-lg border border-border p-3">
+      <div className="flex items-start gap-3">
+        <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+          <span className="text-sm font-medium text-foreground">Fallback models</span>
+          <span className="text-xs text-muted-foreground">
+            Tried in order when the primary model hits rate limits or is unavailable. If Account Pooler routes a provider, its accounts are
+            tried first.
+          </span>
+        </div>
+        <Button type="button" size="sm" variant="outline" disabled={fallbacks.length >= MAX_FALLBACKS} onClick={add}>
+          Add fallback
+        </Button>
+      </div>
+      {fallbacks.length > 0 ? (
+        <ol className="flex flex-col gap-2">
+          {fallbacks.map((item, index) => {
+            const paused = matchingCooldown(cooldowns, item.providerId, item.model);
+            return (
+              <li key={`${index}-${item.providerId}-${item.model}`} className="flex flex-wrap items-center gap-2 rounded-md border border-border/70 bg-foreground/[0.02] px-2.5 py-2">
+                <span className="w-5 shrink-0 text-xs tabular-nums text-muted-foreground">{index + 1}.</span>
+                <div className="min-w-0 flex-1">
+                  <ProviderModelPicker
+                    value={{
+                      providerId: item.providerId,
+                      model: item.model,
+                      reasoningLevel: (item.reasoningLevel ?? "low") as ExperimentalProviderModelPickerValue["reasoningLevel"],
+                    }}
+                    onChange={(next) => update(index, next)}
+                  />
+                </div>
+                {paused ? <CooldownBadge entry={paused} now={now} onReset={onResetCooldown} /> : null}
+                <div className="flex shrink-0 items-center gap-1">
+                  <button
+                    type="button"
+                    aria-label={`Move fallback ${index + 1} up`}
+                    disabled={index === 0}
+                    onClick={() => move(index, -1)}
+                    className={rowButton}
+                  >
+                    ↑
+                  </button>
+                  <button
+                    type="button"
+                    aria-label={`Move fallback ${index + 1} down`}
+                    disabled={index === fallbacks.length - 1}
+                    onClick={() => move(index, 1)}
+                    className={rowButton}
+                  >
+                    ↓
+                  </button>
+                  <button
+                    type="button"
+                    aria-label={`Remove fallback ${index + 1}`}
+                    onClick={() => remove(index)}
+                    className={rowButton}
+                  >
+                    ×
+                  </button>
+                </div>
+              </li>
+            );
+          })}
+        </ol>
+      ) : null}
+      {cooldowns.length > 0 ? (
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-2 text-xs text-muted-foreground">
+          <span>
+            {cooldowns.length} {cooldowns.length === 1 ? "model is" : "models are"} currently paused after an error or limit.
+          </span>
+          <button
+            type="button"
+            onClick={() => onResetCooldown()}
+            className="underline underline-offset-2 hover:text-foreground"
+          >
+            Reset all pauses
+          </button>
+        </div>
+      ) : null}
+      <ErrorLine error={error} />
     </div>
   );
 }

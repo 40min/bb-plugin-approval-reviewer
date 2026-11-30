@@ -57,6 +57,12 @@ const STAGE_LABEL: Record<string, string> = {
   reviewer: "Reviewer",
 };
 
+const STEP_RESULT_LABEL: Record<string, string> = {
+  "skipped-cooldown": "skipped (paused)",
+  "skipped-pool-exhausted": "skipped (pool exhausted)",
+  "skipped-unhealthy": "skipped (unavailable)",
+};
+
 function seconds(ms: number | null): string | null {
   if (ms === null) return null;
   return ms < 1000 ? `${ms} ms` : `${(ms / 1000).toFixed(ms < 10_000 ? 1 : 0)} s`;
@@ -382,7 +388,7 @@ function HistoryDetails({ item }: { item: HistoryItem }) {
               <li key={index} className="flex items-baseline gap-2">
                 <span className="w-24 shrink-0 text-muted-foreground">{STAGE_LABEL[step.stage] ?? step.stage}</span>
                 <span className="min-w-0 flex-1 text-foreground">
-                  {step.result}
+                  {STEP_RESULT_LABEL[step.result] ?? step.result}
                   {step.note ? <span className="text-muted-foreground"> · {step.note}</span> : null}
                 </span>
                 {step.ms !== null ? <span className="shrink-0 tabular-nums text-muted-foreground">{seconds(step.ms)}</span> : null}

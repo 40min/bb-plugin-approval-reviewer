@@ -102,14 +102,16 @@ function modeLabel(state: ThreadReviewState): string {
 function ReasonCard({ item, anchor }: { item: HistoryItem; anchor: DOMRect }) {
   const status = statusOf(item);
   const stages = item.steps
-    .filter((step) => step.stage === "pre-screen" || step.stage === "queue" || step.stage === "reviewer")
+    .filter((step) => step.stage === "pre-screen" || step.stage === "queue" || step.stage === "reviewer" || (step.stage === "inspect" && step.result !== "none"))
     .map((step) => {
       const prefix =
         step.stage === "pre-screen"
           ? "pre-screen"
-          : step.stage === "reviewer" && step.result !== "answered"
-            ? step.result.replace(/^skipped-/, "skipped ")
-            : step.stage;
+          : step.stage === "inspect"
+            ? "inspect"
+            : step.stage === "reviewer" && step.result !== "answered"
+              ? step.result.replace(/^skipped-/, "skipped ")
+              : step.stage;
       return `${prefix}${step.note ? ` ${step.note}` : ""}${step.ms !== null ? ` · ${step.ms < 1000 ? `${step.ms} ms` : `${(step.ms / 1000).toFixed(1)} s`}` : ""}`;
     });
   const width = Math.min(440, Math.max(280, anchor.width));

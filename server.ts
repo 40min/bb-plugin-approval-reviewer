@@ -16,22 +16,34 @@ import {
   applyRules,
   attemptDeadline,
   buildDecisionRequest,
+  buildInspectFollowUpPrompt,
   buildReviewerChain,
   candidateCooldownKeys,
   classifyReviewerFailure,
   computeCooldownUntil,
   cooldownKey,
   DECISION_PRESETS,
+  extractCommandTargets,
+  extractJustRecipe,
+  extractMakefileTarget,
+  extractPackageScript,
   formatReviewerTarget,
+  INSPECT_LIMITS,
   isPoolProviderExhausted,
   isProviderUnhealthy,
   isWarmThreadReusable,
+  parseReviewerReply,
+  pythonModuleCandidates,
   readNeedsHuman,
+  resolveInspectPath,
   reviewerTargetKey,
   shouldKeepInterruptedWarm,
+  truncateInspectedContent,
   type AccountPoolStatusSnapshot,
   type ClassifiedFailure,
   type DecisionPreset,
+  type InspectedFile,
+  type InspectRoundEntry,
   type PoolAvailabilityHint,
   type ProviderErrorSnapshot,
   type RateLimitSnapshot,
@@ -41,6 +53,7 @@ import {
   userAskedFor,
   DEFAULT_REVIEW_POLICY,
   buildReviewerPrompt,
+  findFileChangeTurnCache,
   findPrecedents,
   summarizeTraces,
   type TraceRow,
@@ -269,6 +282,9 @@ const accountPoolStatusOutputSchema = z
   })
   .passthrough();
 
+const scriptInspectModes = ["off", "prefetch", "hybrid"] as const;
+const preScreenScriptPolicies = ["skip", "send", "command-only"] as const;
+
 /** Everything the settings screen edits, kept in plugin kv (the key lives in a 0600 file). */
 const configSchema = z.object({
   allowRules: z.string().max(20000).default(DEFAULT_RULES.allowRules),
@@ -279,6 +295,14 @@ const configSchema = z.object({
   timeoutSeconds: z.number().int().min(10).max(300).default(60),
   /** Ordered backup reviewer models tried when the primary hits limits or is unavailable. */
   fallbackReviewers: z.array(fallbackReviewerSchema).max(5).default([]),
+  /** Whether and how local scripts referenced by a command are inspected before deciding. */
+  scriptInspect: z
+    .object({
+      mode: z.enum(scriptInspectModes).default("hybrid"),
+      /** How external pre-screen handles commands that execute local scripts: skip (keep code local), send snippet, or command-only. */
+      preScreen: z.enum(preScreenScriptPolicies).default("skip"),
+    })
+    .default({ mode: "hybrid", preScreen: "skip" }),
   preScreen: z
     .object({
       service: z.enum(preScreenServices).default("off"),
@@ -306,6 +330,12 @@ const configPatchSchema = z.object({
   reviewerPolicy: z.string().max(8000, "Keep the instructions under 8000 characters").optional(),
   timeoutSeconds: z.number().int().min(10).max(300).optional(),
   fallbackReviewers: z.array(fallbackReviewerSchema).max(5).optional(),
+  scriptInspect: z
+    .object({
+      mode: z.enum(scriptInspectModes).optional(),
+      preScreen: z.enum(preScreenScriptPolicies).optional(),
+    })
+    .optional(),
   preScreen: z
     .object({
       service: z.enum(preScreenServices).optional(),
@@ -444,7 +474,7 @@ type Stored = z.infer<typeof storedSchema>;
 
 /** One stage of a decision, for the trace log. */
 interface TraceStep {
-  stage: "hard-deny" | "guarded" | "allow-rule" | "precedent" | "pre-screen" | "queue" | "reviewer";
+  stage: "hard-deny" | "guarded" | "allow-rule" | "precedent" | "inspect" | "pre-screen" | "queue" | "reviewer";
   result: string;
   ms?: number;
   detail?: Record<string, unknown>;
@@ -519,6 +549,7 @@ export default async function plugin(bb: BbPluginApi) {
     const next = configSchema.parse({
       ...current,
       ...patch,
+      scriptInspect: { ...current.scriptInspect, ...(patch.scriptInspect ?? {}) },
       preScreen: { ...current.preScreen, ...(patch.preScreen ?? {}) },
       concurrency: { ...current.concurrency, ...(patch.concurrency ?? {}) },
     });
@@ -871,6 +902,8 @@ export default async function plugin(bb: BbPluginApi) {
     permissionMode: PermissionMode | null;
     model: string | null;
     reasoningLevel: string | null;
+    /** Timestamp of the newest user message in this thread, used to scope per-turn caches. */
+    latestUserAt: number | null;
     /** Everything the user typed in this thread, newest first. */
     messages: string[];
   }
@@ -917,6 +950,7 @@ export default async function plugin(bb: BbPluginApi) {
       let permissionMode: PermissionMode | null = null;
       let model: string | null = null;
       let reasoningLevel: string | null = null;
+      let latestUserAt: number | null = null;
       for (const row of rows) {
         const data = row.data as Record<string, unknown>;
         const execution = (data.execution ?? {}) as { permissionMode?: unknown; model?: unknown; reasoningLevel?: unknown };
@@ -925,6 +959,7 @@ export default async function plugin(bb: BbPluginApi) {
         if (model === null && typeof execution.model === "string") model = execution.model;
         if (reasoningLevel === null && typeof execution.reasoningLevel === "string") reasoningLevel = execution.reasoningLevel;
         if (data.initiator !== "user" || typeof data.originPluginId === "string") continue;
+        if (latestUserAt === null) latestUserAt = row.createdAt;
         const input = Array.isArray(data.input) ? (data.input as unknown[]) : [];
         const text = input
           .map((item) => {
@@ -935,10 +970,10 @@ export default async function plugin(bb: BbPluginApi) {
           .trim();
         if (text) messages.push(text);
       }
-      return { scanned: rows.length, complete: rows.length < scan || scan >= USER_MESSAGE_SCAN, permissionMode, model, reasoningLevel, messages };
+      return { scanned: rows.length, complete: rows.length < scan || scan >= USER_MESSAGE_SCAN, permissionMode, model, reasoningLevel, latestUserAt, messages };
     } catch (error) {
       bb.log.warn(`could not read ${threadId}'s turns: ${errorText(error)}`);
-      return { scanned: 0, complete: false, permissionMode: null, model: null, reasoningLevel: null, messages: [] };
+      return { scanned: 0, complete: false, permissionMode: null, model: null, reasoningLevel: null, latestUserAt: null, messages: [] };
     }
   }
 
@@ -1234,18 +1269,163 @@ export default async function plugin(bb: BbPluginApi) {
     return { kind: "not-routed" };
   }
 
-  const envHostCache = new Map<string, string | null>();
-  async function hostIdForEnvironment(environmentId: string): Promise<string | null> {
-    if (envHostCache.has(environmentId)) return envHostCache.get(environmentId) ?? null;
+  interface EnvironmentInfo {
+    hostId: string | null;
+    rootPath: string | null;
+  }
+  const envInfoCache = new Map<string, EnvironmentInfo>();
+  async function getEnvironmentInfo(environmentId: string): Promise<EnvironmentInfo> {
+    const cached = envInfoCache.get(environmentId);
+    if (cached) return cached;
     try {
       const env = await bb.sdk.environments.get({ environmentId });
-      const hostId = (env as { hostId?: unknown; host?: { id?: unknown } }).hostId ?? (env as { host?: { id?: unknown } }).host?.id;
-      const resolved = typeof hostId === "string" && hostId.length > 0 ? hostId : null;
-      envHostCache.set(environmentId, resolved);
+      const raw = env as { hostId?: unknown; host?: { id?: unknown }; path?: unknown };
+      const hostId = raw.hostId ?? raw.host?.id;
+      const resolved: EnvironmentInfo = {
+        hostId: typeof hostId === "string" && hostId.length > 0 ? hostId : null,
+        rootPath: typeof raw.path === "string" && raw.path.length > 0 ? raw.path : null,
+      };
+      envInfoCache.set(environmentId, resolved);
       return resolved;
     } catch {
-      return null;
+      return { hostId: null, rootPath: null };
     }
+  }
+
+  /**
+   * Reads a single local file from the reviewed thread's host, strictly inside
+   * workspace (or /tmp when `allowTmp` is true for deterministic pre-fetch) and
+   * never sensitive files or binaries.
+   */
+  async function readSafeFile(
+    env: EnvironmentInfo,
+    rawPath: string,
+    options: { cwd?: string | null; allowTmp: boolean; maxChars?: number; signal: AbortSignal },
+  ): Promise<InspectRoundEntry> {
+    const resolved = resolveInspectPath(rawPath, { cwd: options.cwd, rootPath: env.rootPath, allowTmp: options.allowTmp });
+    if (!resolved.ok) {
+      return { path: rawPath, status: "blocked", detail: resolved.reason };
+    }
+    try {
+      const result = await bb.sdk.files.read({
+        ...(env.hostId ? { hostId: env.hostId } : {}),
+        path: resolved.path,
+        ...(resolved.scope === "workspace" && env.rootPath ? { rootPath: env.rootPath } : {}),
+        signal: AbortSignal.any([AbortSignal.timeout(1500), options.signal]),
+      });
+      if (result.contentEncoding !== "utf8") {
+        return { path: rawPath, status: "binary", detail: "binary file" };
+      }
+      const { content, truncated } = truncateInspectedContent(result.content, options.maxChars ?? INSPECT_LIMITS.maxCharsPerFile);
+      return {
+        path: rawPath,
+        status: "ok",
+        file: {
+          label: resolved.label,
+          ...(resolved.scope === "tmp" ? { note: "outside workspace (/tmp)" } : {}),
+          content,
+          truncated,
+        },
+      };
+    } catch (error) {
+      if (options.signal.aborted) throw new Cancelled();
+      return { path: rawPath, status: "missing", detail: errorText(error).slice(0, 120) };
+    }
+  }
+
+  /**
+   * Deterministically pre-fetches local scripts, Python modules, package.json
+   * scripts or Makefile/justfile targets referenced by a command before any
+   * model runs (0 ms overhead when a command references no local script).
+   */
+  async function preFetchCommandFiles(
+    request: RequestSummary,
+    env: EnvironmentInfo,
+    trace: Trace,
+    signal: AbortSignal,
+  ): Promise<InspectedFile[]> {
+    if (!request.command || !env.rootPath) return [];
+    const targets = extractCommandTargets(request.command);
+    if (targets.length === 0) return [];
+    const startedAt = Date.now();
+    const files: InspectedFile[] = [];
+    const seenLabels = new Set<string>();
+    const skipped: string[] = [];
+    let totalChars = 0;
+
+    const addFile = (file: InspectedFile) => {
+      if (seenLabels.has(file.label) || files.length >= INSPECT_LIMITS.maxPreFetchFiles) return;
+      const budget = INSPECT_LIMITS.maxTotalChars - totalChars;
+      if (budget < 200) return;
+      const { content, truncated } = truncateInspectedContent(file.content, Math.min(INSPECT_LIMITS.maxCharsPerFile, budget));
+      seenLabels.add(file.label);
+      totalChars += content.length;
+      files.push({ ...file, content, truncated: file.truncated || truncated });
+    };
+
+    const tryReadFile = async (rawPath: string, note?: string) => {
+      const res = await readSafeFile(env, rawPath, { cwd: request.cwd, allowTmp: true, signal });
+      if (res.status === "ok") {
+        addFile({ ...res.file, ...(note ? { note: res.file.note ? `${note}; ${res.file.note}` : note } : {}) });
+        return true;
+      }
+      if (res.status === "blocked") skipped.push(`${rawPath} (${res.detail})`);
+      return false;
+    };
+
+    const tryReadRawText = async (candidates: readonly string[]) => {
+      for (const candidate of candidates) {
+        const res = await readSafeFile(env, candidate, { cwd: request.cwd, allowTmp: false, maxChars: 64_000, signal });
+        if (res.status === "ok") return res.file;
+      }
+      return null;
+    };
+
+    for (const target of targets) {
+      if (files.length >= INSPECT_LIMITS.maxPreFetchFiles || totalChars >= INSPECT_LIMITS.maxTotalChars) break;
+      if (target.kind === "file") {
+        await tryReadFile(target.path);
+      } else if (target.kind === "python-module") {
+        for (const candidate of pythonModuleCandidates(target.module)) {
+          if (await tryReadFile(candidate, `python -m ${target.module}`)) break;
+        }
+      } else if (target.kind === "package-script") {
+        const pkg = await tryReadRawText(["package.json"]);
+        const scriptCmd = pkg ? extractPackageScript(pkg.content, target.name) : null;
+        if (scriptCmd) {
+          addFile({ label: pkg!.label, note: `script "${target.name}"`, content: scriptCmd });
+          // Resolve 1 nested script file if package.json runs e.g. `node scripts/deploy.mjs`.
+          for (const nested of extractCommandTargets(scriptCmd)) {
+            if (nested.kind === "file") {
+              await tryReadFile(nested.path, `from script "${target.name}"`);
+              break;
+            }
+            if (nested.kind === "python-module") {
+              for (const candidate of pythonModuleCandidates(nested.module)) {
+                if (await tryReadFile(candidate, `from script "${target.name}"`)) break;
+              }
+              break;
+            }
+          }
+        }
+      } else if (target.kind === "make-target") {
+        const mk = await tryReadRawText(["Makefile", "makefile", "GNUmakefile"]);
+        const recipe = mk ? extractMakefileTarget(mk.content, target.name) : null;
+        if (recipe) addFile({ label: mk!.label, note: target.name ? `target "${target.name}"` : "default target", content: recipe });
+      } else if (target.kind === "just-recipe") {
+        const jf = await tryReadRawText(["justfile", "Justfile"]);
+        const recipe = jf ? extractJustRecipe(jf.content, target.name) : null;
+        if (recipe) addFile({ label: jf!.label, note: target.name ? `recipe "${target.name}"` : "default recipe", content: recipe });
+      }
+    }
+
+    trace.steps.push({
+      stage: "inspect",
+      result: files.length > 0 ? "prefetched" : "none",
+      ms: Date.now() - startedAt,
+      detail: { files: files.map((file) => file.label), ...(skipped.length ? { skipped } : {}) },
+    });
+    return files;
   }
 
   const providerHealthCache = new Map<string, { at: number; ttlMs: number; states: Map<string, { status: string; statusMessage: string | null }> }>();
@@ -1620,21 +1800,52 @@ export default async function plugin(bb: BbPluginApi) {
     trace: Trace,
     signal: AbortSignal,
     fallbackIndex: number,
+    kind: "warm" | "inspect" = "warm",
   ): Promise<{ text: string; afterSeq: number }> {
     const afterSeq = await lastSeq(entry.threadId);
     if (signal.aborted) throw new Cancelled();
+    const prefix = kind === "warm" ? FOLLOW_UP_PREFIX : "";
     await bb.sdk.threads.send({
       threadId: entry.threadId,
       mode: "queue-if-active",
-      input: [{ type: "text", text: `${FOLLOW_UP_PREFIX}${prompt}${NO_TOOLS}`, mentions: [] }],
+      input: [{ type: "text", text: `${prefix}${prompt}${NO_TOOLS}`, mentions: [] }],
     });
     try {
       const answer = await waitForAnswer(entry.threadId, afterSeq, deadline, target.providerId, signal);
-      await logTimings(entry.threadId, target.providerId, target.model, "warm", startedAt, answer.turnStartedAt, Date.now(), afterSeq, trace, fallbackIndex);
+      await logTimings(entry.threadId, target.providerId, target.model, kind, startedAt, answer.turnStartedAt, Date.now(), afterSeq, trace, fallbackIndex);
       return { text: answer.text, afterSeq };
     } catch (error) {
       throw Object.assign(error instanceof Error ? error : new Error(String(error)), { afterSeq });
     }
+  }
+
+  async function maybeInspectRound(
+    entry: PooledReviewer,
+    firstOutput: string,
+    target: ReviewerModelTarget,
+    attemptEnd: number,
+    trace: Trace,
+    signal: AbortSignal,
+    fallbackIndex: number,
+    onInspect?: (paths: string[], reason: string) => Promise<string | null>,
+  ): Promise<string> {
+    if (!onInspect) return firstOutput;
+    const reply = parseReviewerReply(firstOutput, true);
+    if (reply.decision !== "inspect") return firstOutput;
+    if (Date.now() + 3000 >= attemptEnd) {
+      return JSON.stringify({
+        decision: "ask",
+        reason: `Reviewer asked to inspect ${reply.paths.join(", ")}, but there was not enough time left.`,
+      });
+    }
+    const followUp = await onInspect(reply.paths, reply.reason);
+    if (!followUp) return JSON.stringify({ decision: "ask", reason: reply.reason });
+    const round2Start = Date.now();
+    const { text } = await askReviewer(entry, followUp, attemptEnd, target, round2Start, trace, signal, fallbackIndex, "inspect");
+    entry.turns += 1;
+    entry.lastUsedAt = Date.now();
+    await savePool();
+    return text;
   }
 
   async function runSingleReviewerAttempt(
@@ -1646,6 +1857,7 @@ export default async function plugin(bb: BbPluginApi) {
     trace: Trace,
     signal: AbortSignal,
     fallbackIndex: number,
+    onInspect?: (paths: string[], reason: string) => Promise<string | null>,
   ): Promise<string> {
     const key = reviewerTargetKey(target);
     const startedAt = Date.now();
@@ -1660,11 +1872,11 @@ export default async function plugin(bb: BbPluginApi) {
           await dropReviewer(warm);
           continue;
         }
-        const { text } = await askReviewer(warm, prompt, attemptEnd, target, startedAt, trace, signal, fallbackIndex);
+        const { text } = await askReviewer(warm, prompt, attemptEnd, target, startedAt, trace, signal, fallbackIndex, "warm");
         warm.turns += 1;
         warm.lastUsedAt = Date.now();
         await savePool();
-        return text;
+        return await maybeInspectRound(warm, text, target, attemptEnd, trace, signal, fallbackIndex, onInspect);
       } catch (error) {
         if (signal.aborted) {
           // After a reload the new plugin owns this thread; leave it alone.
@@ -1727,7 +1939,7 @@ export default async function plugin(bb: BbPluginApi) {
       entry.lastUsedAt = Date.now();
       await savePool();
       await logTimings(reviewer.id, target.providerId, target.model, "cold", coldStartedAt, answer.turnStartedAt, Date.now(), 0, trace, fallbackIndex);
-      return answer.text;
+      return await maybeInspectRound(entry, answer.text, target, attemptEnd, trace, signal, fallbackIndex, onInspect);
     } catch (error) {
       if (disposed) {
         // The new plugin owns the pool now; leave the thread alone.
@@ -1761,6 +1973,7 @@ export default async function plugin(bb: BbPluginApi) {
     timeoutSeconds: number,
     trace: Trace,
     signal: AbortSignal,
+    onInspect?: (paths: string[], reason: string) => Promise<string | null>,
   ): Promise<{ text: string; target: ReviewerModelTarget; fallbackIndex: number }> {
     if (!reviewed.environmentId) throw new Error("the reviewed thread has no environment to run the reviewer in");
     if (chain.length === 0) throw new Error("no reviewer model configured");
@@ -1779,11 +1992,12 @@ export default async function plugin(bb: BbPluginApi) {
     const queuedMs = Date.now() - requestedAt;
     if (queuedMs >= 100) trace.steps.push({ stage: "queue", result: "waited", ms: queuedMs, detail: { running, waiting: waiters.length } });
 
-    const [hostId, providerHealth, poolStatusSnapshot] = await Promise.all([
-      hostIdForEnvironment(environmentId),
+    const [envInfo, providerHealth, poolStatusSnapshot] = await Promise.all([
+      getEnvironmentInfo(environmentId),
       readProviderHealth(environmentId),
       readAccountPoolStatus(),
     ]);
+    const hostId = envInfo.hostId;
 
     const now = Date.now();
     interface CandidatePlan {
@@ -1864,7 +2078,7 @@ export default async function plugin(bb: BbPluginApi) {
         }
         const attemptEnd = attemptDeadline(attemptNow, deadline, toTry.length - index);
         try {
-          const text = await runSingleReviewerAttempt(reviewed, environmentId, target, prompt, attemptEnd, trace, signal, fallbackIndex);
+          const text = await runSingleReviewerAttempt(reviewed, environmentId, target, prompt, attemptEnd, trace, signal, fallbackIndex, onInspect);
           clearTargetCooldowns(target, hostId, routedByPool);
           return { text, target, fallbackIndex };
         } catch (error) {
@@ -1955,6 +2169,7 @@ export default async function plugin(bb: BbPluginApi) {
     config: ReviewerConfig,
     trace: Trace,
     signal: AbortSignal,
+    inspectedFiles: readonly InspectedFile[] = [],
   ): Promise<{ decision: Decision; by: ReviewRecord["by"]; reason: string } | null> {
     const preset = config.preScreen.service as DecisionPreset | "off";
     const apiKey = readKey();
@@ -1964,7 +2179,7 @@ export default async function plugin(bb: BbPluginApi) {
     const model = config.preScreen.model.trim() || defaults?.model || "";
     if (!url || !model) return null;
     const startedAt = Date.now();
-    const requestBody = buildDecisionRequest(model, request, user);
+    const requestBody = buildDecisionRequest(model, request, user, inspectedFiles);
     trace.preScreenState = requestBody.state;
     try {
       const response = await fetch(url, {
@@ -2005,7 +2220,7 @@ export default async function plugin(bb: BbPluginApi) {
     threadId: string,
     providerId: string,
     model: string | null,
-    kind: "cold" | "warm",
+    kind: "cold" | "warm" | "inspect",
     startedAt: number,
     turnStartedAt: number | null,
     answeredAt: number,
@@ -2062,7 +2277,7 @@ export default async function plugin(bb: BbPluginApi) {
       providerId: string;
       threadTitle: string | null;
       /** The user's messages and earlier decisions; read only when rules do not settle it. */
-      load: () => Promise<{ messages: string[]; past: PastDecision[] }>;
+      load: () => Promise<{ messages: string[]; past: PastDecision[]; latestUserAt: number | null }>;
       threadModel: string | null;
       threadReasoningLevel: string | null;
     },
@@ -2095,12 +2310,31 @@ export default async function plugin(bb: BbPluginApi) {
         return { decision: ruled.decision, by: "rule", reason: `Matches rule ${ruled.rule.source}` };
       }
     }
-    const { messages, past } = await context.load();
+    const { messages, past, latestUserAt } = await context.load();
     const precedents = findPrecedents(request, past);
     // A guarded action always goes to the model, which weighs your latest words.
     if (!guarded && precedents.exactUser?.decision === "allow") {
       trace.steps.push({ stage: "precedent", result: "allow" });
       return { decision: "allow", by: "precedent", reason: "You allowed this same request earlier in this thread." };
+    }
+    const envInfo = reviewed.environmentId ? await getEnvironmentInfo(reviewed.environmentId) : { hostId: null, rootPath: null };
+    if (!guarded) {
+      const fileCacheHit = findFileChangeTurnCache(request, past, {
+        turnStartedAt: latestUserAt,
+        workspaceRoot: envInfo.rootPath,
+      });
+      if (fileCacheHit) {
+        if (fileCacheHit.scope === "file") {
+          trace.steps.push({ stage: "precedent", result: "allow-file", detail: { path: fileCacheHit.path } });
+          return { decision: "allow", by: "precedent", reason: "Same file was already approved for editing in this turn." };
+        }
+        trace.steps.push({ stage: "precedent", result: "allow-root", detail: { root: fileCacheHit.root, count: fileCacheHit.count } });
+        return {
+          decision: "allow",
+          by: "precedent",
+          reason: `Earlier edits in ${fileCacheHit.root} (${fileCacheHit.count} files) were already approved in this turn.`,
+        };
+      }
     }
     const user = selectUserContext(messages, request);
     trace.context = {
@@ -2110,9 +2344,17 @@ export default async function plugin(bb: BbPluginApi) {
       earlier: user.earlier,
       precedents: precedents.similar.map((entry) => ({ decision: entry.decision, by: entry.by, headline: entry.request.headline.slice(0, 200) })),
     };
+    const inspectMode = config.scriptInspect.mode;
+    const preScreenPolicy = config.scriptInspect.preScreen;
+    const hasScriptTargets = request.command ? extractCommandTargets(request.command).length > 0 : false;
+    const inspectedFiles = inspectMode === "off" ? [] : await preFetchCommandFiles(request, envInfo, trace, signal);
     if (!guarded) {
-      const fast = await preScreen(request, user, config, trace, signal);
-      if (fast) return fast;
+      if (hasScriptTargets && preScreenPolicy === "skip" && config.preScreen.service !== "off") {
+        trace.steps.push({ stage: "pre-screen", result: "skipped-script", detail: { reason: "local script routed to reviewer" } });
+      } else {
+        const fast = await preScreen(request, user, config, trace, signal, preScreenPolicy === "send" ? inspectedFiles : []);
+        if (fast) return fast;
+      }
     }
     const choice = await readReviewerChoice();
     if (choice.kind === "rules-only") {
@@ -2122,6 +2364,7 @@ export default async function plugin(bb: BbPluginApi) {
         reason: guarded ? `You asked for an action on your "deny unless I ask" list (${guarded.rule}); the model reviewer is off, so you decide.` : "No rule covers it and the model reviewer is off.",
       };
     }
+    const allowInspect = inspectMode === "hybrid" && envInfo.rootPath !== null;
     const prompt = buildReviewerPrompt(request, {
       providerId: context.providerId,
       threadTitle: context.threadTitle,
@@ -2129,9 +2372,11 @@ export default async function plugin(bb: BbPluginApi) {
       user,
       precedents: precedents.similar,
       ...(guarded ? { guarded } : {}),
+      ...(inspectedFiles.length ? { inspectedFiles } : {}),
+      allowInspect,
     }, config.reviewerPolicy.trim() || DEFAULT_REVIEW_POLICY);
     trace.reviewerPrompt = prompt;
-    bb.log.info(`review prompt: ${prompt.length} chars, ${messages.length} user messages, ${precedents.similar.length} precedents`);
+    bb.log.info(`review prompt: ${prompt.length} chars, ${messages.length} user messages, ${precedents.similar.length} precedents, ${inspectedFiles.length} prefetched files`);
     try {
       const primary: ReviewerModelTarget =
         choice.kind === "model"
@@ -2145,7 +2390,37 @@ export default async function plugin(bb: BbPluginApi) {
           reasoningLevel: entry.reasoningLevel ?? null,
         })),
       );
-      const { text: output } = await runBbReviewer(reviewed, interactionId, headline, chain, prompt, config.timeoutSeconds, trace, signal);
+      const onInspect = allowInspect
+        ? async (paths: string[], reason: string): Promise<string | null> => {
+            const inspectStarted = Date.now();
+            const requested = paths.slice(0, INSPECT_LIMITS.maxInspectFiles);
+            const entries: InspectRoundEntry[] = [];
+            let remainingBudget: number = INSPECT_LIMITS.maxTotalChars;
+            for (const rawPath of requested) {
+              if (signal.aborted) throw new Cancelled();
+              const entry = await readSafeFile(envInfo, rawPath, {
+                cwd: request.cwd,
+                allowTmp: false,
+                maxChars: Math.min(INSPECT_LIMITS.maxCharsPerFile, Math.max(500, remainingBudget)),
+                signal,
+              });
+              if (entry.status === "ok") remainingBudget = Math.max(0, remainingBudget - entry.file.content.length);
+              entries.push(entry);
+            }
+            const read = entries.filter((entry) => entry.status === "ok").map((entry) => (entry.status === "ok" ? entry.file.label : ""));
+            const blocked = entries.filter((entry) => entry.status === "blocked").map((entry) => `${entry.path} (${entry.status === "blocked" ? entry.detail : ""})`);
+            const missing = entries.filter((entry) => entry.status === "missing" || entry.status === "binary").map((entry) => entry.path);
+            trace.steps.push({
+              stage: "inspect",
+              result: read.length > 0 ? "model-requested" : "model-blocked",
+              ms: Date.now() - inspectStarted,
+              detail: { requested, read, ...(blocked.length ? { blocked } : {}), ...(missing.length ? { missing } : {}), reason },
+            });
+            bb.log.info(`reviewer inspect round: requested=${JSON.stringify(requested)} read=${JSON.stringify(read)} blocked=${JSON.stringify(blocked)}`);
+            return buildInspectFollowUpPrompt(entries);
+          }
+        : undefined;
+      const { text: output } = await runBbReviewer(reviewed, interactionId, headline, chain, prompt, config.timeoutSeconds, trace, signal, onInspect);
       return { ...parseVerdict(output), by: "model" };
     } catch (error) {
       if (signal.aborted) throw new Cancelled();
@@ -2190,14 +2465,14 @@ export default async function plugin(bb: BbPluginApi) {
     const turn = await turnSettings(thread.id);
     const scope = await scopeFor(thread.id, thread.providerId, turn.permissionMode);
     if (!scope.active) return;
-    let history: Promise<{ messages: string[]; past: PastDecision[] }> | null = null;
+    let history: Promise<{ messages: string[]; past: PastDecision[]; latestUserAt: number | null }> | null = null;
     const load = () =>
       (history ??= (async () => {
         const [full, past] = await Promise.all([
           turn.complete ? turn : latestUserTurn(thread.id),
           pastDecisions(thread.id, new Set(scope.stored.reviewedIds ?? [])),
         ]);
-        return { messages: full.messages, past };
+        return { messages: full.messages, past, latestUserAt: full.latestUserAt };
       })());
 
     const headline = request.headline.slice(0, 300);
@@ -2347,6 +2622,18 @@ export default async function plugin(bb: BbPluginApi) {
     const detail = (step.detail ?? {}) as Record<string, unknown>;
     if (step.stage === "pre-screen" && typeof detail.needsHuman === "number") return `p=${detail.needsHuman.toFixed(2)} vs ${detail.threshold}`;
     if (step.stage === "pre-screen" && typeof detail.error === "string") return detail.error;
+    if (step.stage === "pre-screen" && typeof detail.reason === "string") return detail.reason;
+    if (step.stage === "inspect") {
+      const files = Array.isArray(detail.files) ? (detail.files as unknown[]).filter((x): x is string => typeof x === "string") : [];
+      const read = Array.isArray(detail.read) ? (detail.read as unknown[]).filter((x): x is string => typeof x === "string") : [];
+      const blocked = Array.isArray(detail.blocked) ? (detail.blocked as unknown[]).filter((x): x is string => typeof x === "string") : [];
+      const parts = [
+        ...(files.length ? [files.join(", ")] : []),
+        ...(read.length ? [`read ${read.join(", ")}`] : []),
+        ...(blocked.length ? [`blocked ${blocked.join(", ")}`] : []),
+      ];
+      return parts.length ? parts.join(" · ") : null;
+    }
     if (step.stage === "reviewer") {
       const modelLabel = typeof detail.model === "string" ? detail.model : typeof detail.providerId === "string" ? detail.providerId : null;
       const fallbackTag = typeof detail.fallbackIndex === "number" && detail.fallbackIndex > 0 ? " (fallback)" : "";
@@ -2370,6 +2657,13 @@ export default async function plugin(bb: BbPluginApi) {
         return `${modelLabel ?? "model"}${fallbackTag} (${status})`;
       }
       if (typeof detail.error === "string") return detail.error;
+    }
+    if (step.stage === "precedent") {
+      if (typeof detail.root === "string") {
+        const count = typeof detail.count === "number" ? ` (${detail.count} files)` : "";
+        return `${detail.root}${count}`;
+      }
+      if (typeof detail.path === "string") return detail.path;
     }
     if (step.stage === "queue" && typeof detail.waiting === "number") return `${detail.running} running, ${detail.waiting} waiting`;
     if (typeof detail.rule === "string") return detail.rule;
@@ -2598,6 +2892,8 @@ export default async function plugin(bb: BbPluginApi) {
     "                                                         Show or set who reviews, e.g. claude-code/claude-haiku-5-5 low",
     "  bb approval-reviewer fallback [add <provider>/<model> [<reasoning>] | remove <index|provider/model> | clear | reset] [--json]",
     "                                                         Show or manage ordered backup reviewer models and active cooldowns",
+    "  bb approval-reviewer inspect [off|prefetch|hybrid] [--pre-screen skip|send|command-only] [--json]",
+    "                                                         Show or set local script inspection mode and external pre-screen privacy",
     "  bb approval-reviewer providers [<provider> manual|auto on|off | <provider> default]",
     "                                                         Where each provider is reviewed: in Ask and Accept edits (manual), and over its own Auto",
     "  bb approval-reviewer history [--thread <id>] [--limit 30] [--json]   Every approval request of a thread: who settled it, why, how long",
@@ -2663,6 +2959,11 @@ export default async function plugin(bb: BbPluginApi) {
         name: "fallback",
         summary: "Show or manage ordered backup reviewer models and active cooldowns",
         usage: "bb approval-reviewer fallback [add <provider>/<model> [<reasoning>] | remove <index|provider/model> | clear | reset] [--json]",
+      },
+      {
+        name: "inspect",
+        summary: "Show or set local script inspection mode and external pre-screen privacy",
+        usage: "bb approval-reviewer inspect [off|prefetch|hybrid] [--pre-screen skip|send|command-only] [--json]",
       },
     ],
     async run(argv, ctx) {
@@ -2833,6 +3134,23 @@ export default async function plugin(bb: BbPluginApi) {
           const pre = state.config.preScreen;
           const label = pre.service === "off" ? "off" : `${pre.service} · ${pre.model || "default model"} · allow below ${pre.allowBelow}`;
           return out({ ...pre, keySet: state.keySet }, `Pre-screen: ${label}; key ${state.keySet ? "set" : "not set"}`);
+        }
+        case "inspect": {
+          const preFlag = operands.indexOf("--pre-screen");
+          const preValue = preFlag >= 0 ? operands[preFlag + 1] : undefined;
+          const modeArg = operands.find((operand, index) => !operand.startsWith("--") && index !== preFlag + 1);
+          const patch: z.infer<typeof configPatchSchema>["scriptInspect"] = {};
+          if (modeArg !== undefined) {
+            if (!(scriptInspectModes as readonly string[]).includes(modeArg)) break;
+            patch.mode = modeArg as (typeof scriptInspectModes)[number];
+          }
+          if (preFlag >= 0) {
+            if (!preValue || !(preScreenScriptPolicies as readonly string[]).includes(preValue)) break;
+            patch.preScreen = preValue as (typeof preScreenScriptPolicies)[number];
+          }
+          const state = Object.keys(patch).length ? await updateConfig({ scriptInspect: patch }) : await configState();
+          const si = state.config.scriptInspect;
+          return out(si, `Script inspection: ${si.mode}; external pre-screen on scripts: ${si.preScreen}`);
         }
         case "fallback": {
           const [action, target, reasoning] = operands;

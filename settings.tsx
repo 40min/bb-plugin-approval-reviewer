@@ -101,13 +101,20 @@ function useConfig() {
   useRealtime(CONFIG_CHANGED, load);
 
   const save = useCallback(
-    (patch: Partial<Omit<ReviewerConfig, "preScreen" | "concurrency">> & { preScreen?: Partial<ReviewerConfig["preScreen"]>; concurrency?: Partial<ReviewerConfig["concurrency"]> }) => {
+    (
+      patch: Partial<Omit<ReviewerConfig, "preScreen" | "concurrency" | "scriptInspect">> & {
+        preScreen?: Partial<ReviewerConfig["preScreen"]>;
+        concurrency?: Partial<ReviewerConfig["concurrency"]>;
+        scriptInspect?: Partial<ReviewerConfig["scriptInspect"]>;
+      },
+    ) => {
       setState((current) =>
         current && {
           ...current,
           config: {
             ...current.config,
             ...patch,
+            scriptInspect: { ...current.config.scriptInspect, ...(patch.scriptInspect ?? {}) },
             preScreen: { ...current.config.preScreen, ...(patch.preScreen ?? {}) },
             concurrency: { ...current.config.concurrency, ...(patch.concurrency ?? {}) },
           },
@@ -432,7 +439,79 @@ export function ReviewerSection() {
       {choice.kind !== "rules-only" ? (
         <FallbackModels primary={choice.kind === "model" ? choice : null} cooldowns={cooldowns} now={now} onResetCooldown={reset} />
       ) : null}
+      {choice.kind !== "rules-only" ? <ScriptInspection /> : null}
       {choice.kind !== "rules-only" ? <PreScreen /> : null}
+    </div>
+  );
+}
+
+const SCRIPT_INSPECT_MODES: { value: ReviewerConfig["scriptInspect"]["mode"]; label: string; hint: string }[] = [
+  { value: "off", label: "Off", hint: "The reviewer sees only the command string, never local files." },
+  { value: "prefetch", label: "Pre-fetch only", hint: "Pre-fetches the script, Python module, package.json script or Makefile target into the prompt. Always 1 turn." },
+  { value: "hybrid", label: "Pre-fetch + inspect", hint: "Pre-fetches the entrypoint and lets the reviewer request 1 safe read-only round for up to 3 imported workspace files." },
+];
+
+const PRESCREEN_SCRIPT_OPTIONS: { value: ReviewerConfig["scriptInspect"]["preScreen"]; label: string }[] = [
+  { value: "skip", label: "Skip pre-screen for scripts (keep code local)" },
+  { value: "send", label: "Send script snippet to pre-screen" },
+  { value: "command-only", label: "Pre-screen command line only (no code)" },
+];
+
+function ScriptInspection() {
+  const { state, error, save } = useConfig();
+  if (state === null) return null;
+  const si = state.config.scriptInspect;
+  const selectedMode = SCRIPT_INSPECT_MODES.find((entry) => entry.value === si.mode) ?? SCRIPT_INSPECT_MODES[2]!;
+  const preScreenOn = state.config.preScreen.service !== "off";
+
+  return (
+    <div className="flex flex-col gap-3 rounded-lg border border-border p-3">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+          <span className="flex items-center gap-2 text-sm font-medium text-foreground">
+            <Icon name="FileText" className="size-3.5" aria-hidden="true" />
+            Script inspection
+          </span>
+          <span className="text-xs text-muted-foreground">
+            Lets the reviewer see what a local script actually does before approving it. Secrets (.env, keys, credentials) and binaries are always blocked.
+          </span>
+        </div>
+        <div role="radiogroup" aria-label="Script inspection mode" className="inline-flex shrink-0 rounded-md border border-border p-0.5">
+          {SCRIPT_INSPECT_MODES.map((option) => {
+            const selected = si.mode === option.value;
+            return (
+              <button
+                key={option.value}
+                type="button"
+                role="radio"
+                aria-checked={selected}
+                onClick={() => void save({ scriptInspect: { mode: option.value } })}
+                className={cn(
+                  "rounded px-2.5 py-1 text-xs whitespace-nowrap",
+                  selected ? "bg-foreground/10 text-foreground" : "text-muted-foreground hover:text-foreground",
+                )}
+              >
+                {option.label}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+      <span className="text-xs text-muted-foreground/80">{selectedMode.hint}</span>
+      {preScreenOn ? (
+        <Field
+          label="External pre-screen privacy (for commands running local scripts)"
+          hint="Skip keeps your local script code off OpenRouter / external pre-screen and avoids approving unseen scripts blindly."
+        >
+          <Select
+            label="External pre-screen on scripts"
+            value={si.preScreen}
+            options={PRESCREEN_SCRIPT_OPTIONS}
+            onChange={(next) => void save({ scriptInspect: { preScreen: next } })}
+          />
+        </Field>
+      ) : null}
+      <ErrorLine error={error} />
     </div>
   );
 }

@@ -37,7 +37,13 @@ reviewer settles it the way Claude Code and Codex Auto do:
    sentences about this action or about permission ("you may push to main",
    "never touch prod", «запушь в main», «старые сборки можно удалять»), in
    English and Russian, about 6,000 characters at most. Agent text and command
-   output are left out, so they cannot talk the reviewer into anything. It also
+   output are left out, so they cannot talk the reviewer into anything. When a
+   command invokes a local script (`python`, `node`, `bash`, `./script.sh`,
+   `python -m pkg.mod`, `npm run`, `make`, `just`), the plugin automatically
+   pre-fetches its source (strictly filtered — no `.env`, keys, secrets or
+   binaries) as untrusted data, and allows the reviewer at most one controlled
+   `inspect` round to read up to 3 imported workspace files without giving the
+   model direct shell or filesystem tools. It also
    sees up to five earlier decisions in the thread on the same program or tool.
    If you already allowed the very same request in this thread (same command
    in the same directory, or the same tool with the same arguments), it is
@@ -113,7 +119,7 @@ settings fields; everything is kept in plugin storage, the pre-screen key in a
 | Section | What it sets | Default |
 | --- | --- | --- |
 | Where it reviews | Per provider: a switch for Ask and Accept edits, and for providers with their own Auto a switch "Over its Auto" | On for providers without their own Auto; off over every Auto |
-| Who reviews | A separate model (BB's provider and model picker), the thread's own model, or rules only; ordered fallback models (up to 5) with automatic cooldown; plus the instant pre-screen (service, model, key, threshold) | Claude Code · Haiku 5.5 · Low; no fallbacks; pre-screen off |
+| Who reviews | A separate model (BB's provider and model picker), the thread's own model, or rules only; ordered fallback models (up to 5) with automatic cooldown; script inspection mode (`off`, `pre-fetch`, `pre-fetch + inspect`) and pre-screen script privacy (`skip`, `send`, `command-only`); plus the instant pre-screen | Claude Code · Haiku 5.5 · Low; no fallbacks; `pre-fetch + inspect` (`skip` pre-screen on scripts); pre-screen off |
 | Rules | Three text fields, one rule per line (`command(…)`, `tool(…)`, `mcp(…)`, `file(…)`): Always allow, Deny unless I ask, Always deny; a box to try a command against them | allow `git status`, `git diff`, `git log`, `ls`, `mcp(bb-bridge/*)`; only when asked `sudo`, `git push --force`, `git push -f`; deny `rm -rf /` |
 | Parallel reviews | Reviews at once in all and per thread, when an idle reviewer thread closes, and a live count of running, waiting and warm reviews | 4 in all, 2 per thread, close after 15 min idle |
 | Advanced | Reviewer instructions (with reset to default) and the timeout | The Claude Code / Codex Auto policy; 60 s |

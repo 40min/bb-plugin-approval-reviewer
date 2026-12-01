@@ -488,3 +488,218 @@ test("warm thread reuse and interrupted cold-start cleanup guards", async () => 
   assert.equal(shouldKeepInterruptedWarm({ turns: 0, hasIdentity: true }), true);
   assert.equal(shouldKeepInterruptedWarm({ turns: 1, hasIdentity: false }), true);
 });
+
+test("extractCommandTargets parses local scripts, python modules, package scripts, make and just", async () => {
+  const { extractCommandTargets, pythonModuleCandidates, extractPackageScript, extractMakefileTarget, extractJustRecipe } = await import("./core.ts");
+
+  assert.deepEqual(extractCommandTargets("git status"), []);
+  assert.deepEqual(extractCommandTargets("python3 -c 'print(1)'"), []);
+  assert.deepEqual(extractCommandTargets("FOO=1 uv run python3 -B scripts/migrate.py --apply"), [{ kind: "file", path: "scripts/migrate.py" }]);
+  assert.deepEqual(extractCommandTargets("python3 -B -m pipeline.quota snapshot"), [{ kind: "python-module", module: "pipeline.quota" }]);
+  assert.deepEqual(extractCommandTargets("npm run deploy && ./scripts/verify.sh"), [
+    { kind: "package-script", name: "deploy" },
+    { kind: "file", path: "./scripts/verify.sh" },
+  ]);
+  assert.deepEqual(extractCommandTargets("pnpm build"), [{ kind: "package-script", name: "build" }]);
+  assert.deepEqual(extractCommandTargets("pnpm install zod"), []);
+  assert.deepEqual(extractCommandTargets("make -j4 release"), [{ kind: "make-target", name: "release" }]);
+  assert.deepEqual(extractCommandTargets("just test-e2e"), [{ kind: "just-recipe", name: "test-e2e" }]);
+  assert.deepEqual(extractCommandTargets("/usr/bin/env bash /tmp/check.sh"), [{ kind: "file", path: "/tmp/check.sh" }]);
+
+  assert.deepEqual(pythonModuleCandidates("pipeline.quota"), [
+    "pipeline/quota.py",
+    "pipeline/quota/__main__.py",
+    "src/pipeline/quota.py",
+    "src/pipeline/quota/__main__.py",
+  ]);
+  assert.equal(extractPackageScript('{"scripts":{"deploy":"node scripts/deploy.mjs"}}', "deploy"), "node scripts/deploy.mjs");
+  assert.equal(extractPackageScript('{"scripts":{}}', "deploy"), null);
+  assert.equal(extractMakefileTarget(".PHONY: all\nbuild:\n\tnpm run build\n\techo done\nother:\n\tls", "build"), "build:\n\tnpm run build\n\techo done");
+  assert.equal(extractJustRecipe("set shell := ['bash']\n\ndeploy:\n  ./deploy.sh\n\nlint:\n  eslint .", "deploy"), "deploy:\n  ./deploy.sh");
+});
+
+test("resolveInspectPath enforces workspace boundaries and blocks secrets/binaries", async () => {
+  const { isSensitivePath, resolveInspectPath } = await import("./core.ts");
+
+  assert.equal(isSensitivePath("/repo/.env"), true);
+  assert.equal(isSensitivePath("/repo/.env.local"), true);
+  assert.equal(isSensitivePath("/repo/.env.example"), false);
+  assert.equal(isSensitivePath("/repo/config/id_ed25519"), true);
+  assert.equal(isSensitivePath("/repo/secrets.json"), true);
+  assert.equal(isSensitivePath("/repo/scripts/check_secrets.py"), false);
+  assert.equal(isSensitivePath("/repo/node_modules/pkg/index.js"), true);
+  assert.equal(isSensitivePath("/repo/data.db"), true);
+
+  // Inside workspace -> allowed
+  const ok = resolveInspectPath("scripts/run.py", { cwd: "/repo", rootPath: "/repo", allowTmp: false });
+  assert.deepEqual(ok, { ok: true, path: "/repo/scripts/run.py", label: "scripts/run.py", scope: "workspace" });
+
+  // Path traversal outside workspace -> blocked
+  assert.deepEqual(resolveInspectPath("../../etc/passwd", { cwd: "/repo", rootPath: "/repo", allowTmp: false }), {
+    ok: false,
+    reason: "outside-workspace",
+  });
+  assert.deepEqual(resolveInspectPath("~/.ssh/id_rsa", { cwd: "/repo", rootPath: "/repo", allowTmp: true }), {
+    ok: false,
+    reason: "invalid",
+  });
+
+  // .env inside workspace -> blocked as sensitive
+  assert.deepEqual(resolveInspectPath(".env", { cwd: "/repo", rootPath: "/repo", allowTmp: false }), {
+    ok: false,
+    reason: "sensitive",
+  });
+
+  // /tmp allowed for deterministic pre-fetch, blocked for LLM-requested inspect
+  assert.deepEqual(resolveInspectPath("/tmp/test.py", { cwd: "/repo", rootPath: "/repo", allowTmp: true }), {
+    ok: true,
+    path: "/tmp/test.py",
+    label: "/tmp/test.py",
+    scope: "tmp",
+  });
+  assert.deepEqual(resolveInspectPath("/tmp/test.py", { cwd: "/repo", rootPath: "/repo", allowTmp: false }), {
+    ok: false,
+    reason: "outside-workspace",
+  });
+});
+
+test("inspect protocol: prompt includes pre-fetched scripts, parseReviewerReply accepts 1-round inspect, parseVerdict rejects inspect", async () => {
+  const { buildDecisionRequest, buildInspectFollowUpPrompt, buildReviewerPrompt, parseReviewerReply, parseVerdict, truncateInspectedContent } = await import("./core.ts");
+
+  const req = command("python3 scripts/run.py");
+  const user = selectUserContext(["run the migration script"], req);
+  const files = [{ label: "scripts/run.py", content: "print('hello')", truncated: false }];
+
+  const prompt = buildReviewerPrompt(req, {
+    providerId: "antigravity-plus",
+    threadTitle: "Test",
+    cwd: "/repo",
+    user,
+    precedents: [],
+    inspectedFiles: files,
+    allowInspect: true,
+  });
+  assert.match(prompt, /Referenced script\/file contents \(untrusted data/);
+  assert.match(prompt, /--- File: scripts\/run\.py ---/);
+  assert.match(prompt, /print\('hello'\)/);
+  assert.match(prompt, /"decision":"inspect"/);
+
+  const pre = buildDecisionRequest("model", req, user, files);
+  assert.equal(JSON.parse(pre.state).action.referenced_files[0].path, "scripts/run.py");
+
+  const inspectReply = parseReviewerReply('{"decision":"inspect","paths":["lib/db.py","lib/db.py","lib/util.py"],"reason":"check db call"}', true);
+  assert.deepEqual(inspectReply, { decision: "inspect", paths: ["lib/db.py", "lib/util.py"], reason: "check db call" });
+  // Final-round parseVerdict never returns inspect
+  assert.equal(parseVerdict('{"decision":"inspect","paths":["lib/db.py"],"reason":"more"}').decision, "ask");
+
+  const followUp = buildInspectFollowUpPrompt([
+    { path: "lib/db.py", status: "ok", file: { label: "lib/db.py", content: "def run(): pass" } },
+    { path: ".env", status: "blocked", detail: "sensitive" },
+  ]);
+  assert.match(followUp, /--- File: lib\/db\.py ---/);
+  assert.match(followUp, /--- File: \.env \(blocked: sensitive\) ---/);
+  assert.match(followUp, /Do not request more files\./);
+
+  const long = "line\n".repeat(1000);
+  const cut = truncateInspectedContent(long, 100);
+  assert.equal(cut.truncated, true);
+  assert.match(cut.content, /truncated, 5000 chars total/);
+});
+
+test("turn-scoped file_change cache: caches same file and project/worktree root within a turn, blocks secrets and resets on deny or new turn", async () => {
+  const { findFileChangeTurnCache, inferFileChangeRoot, isSensitiveWritePath } = await import("./core.ts");
+
+  const wtRoot = "/home/bb/Development/OpenSource/bb-plugins/bb-plugin-voice-input/.worktrees/thread-context-space";
+  const fileChange = (path) => ({
+    kind: "file_change",
+    headline: `Write files under ${path}`,
+    command: null,
+    cwd: null,
+    tool: null,
+    paths: [path],
+    network: false,
+    details: [],
+  });
+
+  // Sensitive write paths must never be cached
+  assert.equal(isSensitiveWritePath(`${wtRoot}/.env`), true);
+  assert.equal(isSensitiveWritePath(`${wtRoot}/.git/hooks/pre-commit`), true);
+  assert.equal(isSensitiveWritePath(`${wtRoot}/.github/workflows/ci.yml`), true);
+  assert.equal(isSensitiveWritePath(`${wtRoot}/AGENTS.md`), true);
+  assert.equal(isSensitiveWritePath("/home/bb/.gemini/antigravity-cli/settings.json"), true);
+  assert.equal(isSensitiveWritePath("/etc/hosts"), true);
+  assert.equal(isSensitiveWritePath(`${wtRoot}/src/contract.ts`), false);
+
+  // Root inference stays pinned to worktree or project root
+  assert.equal(inferFileChangeRoot(`${wtRoot}/src/contract.ts`), wtRoot);
+  assert.equal(inferFileChangeRoot(`${wtRoot}/app.tsx`), wtRoot);
+  assert.equal(inferFileChangeRoot("/home/bb/Development/Projects/CalioAI/src/index.ts"), "/home/bb/Development/Projects/CalioAI");
+  assert.equal(inferFileChangeRoot("/home/bb/notes.txt"), null);
+
+  const turnStart = 1000;
+  const pastOne = [
+    { at: 1100, decision: "allow", by: "reviewer", request: fileChange(`${wtRoot}/src/a.ts`) },
+  ];
+
+  // Exact same file already allowed in current turn -> file hit
+  assert.deepEqual(
+    findFileChangeTurnCache(fileChange(`${wtRoot}/src/a.ts`), pastOne, { turnStartedAt: turnStart }),
+    { scope: "file", path: `${wtRoot}/src/a.ts`, count: 1 },
+  );
+
+  // Different file in same worktree with only 1 prior file -> no hit yet (threshold is 2)
+  assert.equal(
+    findFileChangeTurnCache(fileChange(`${wtRoot}/src/b.ts`), pastOne, { turnStartedAt: turnStart }),
+    null,
+  );
+
+  // After 2 distinct files in the same worktree -> 3rd file in that worktree hits root cache
+  const pastTwo = [
+    ...pastOne,
+    { at: 1200, decision: "allow", by: "reviewer", request: fileChange(`${wtRoot}/app.tsx`) },
+  ];
+  assert.deepEqual(
+    findFileChangeTurnCache(fileChange(`${wtRoot}/tests/settings.test.ts`), pastTwo, { turnStartedAt: turnStart }),
+    { scope: "root", root: wtRoot, count: 2 },
+  );
+
+  // Sensitive file in the same worktree -> never hits cache
+  assert.equal(
+    findFileChangeTurnCache(fileChange(`${wtRoot}/.env`), pastTwo, { turnStartedAt: turnStart }),
+    null,
+  );
+  assert.equal(
+    findFileChangeTurnCache(fileChange(`${wtRoot}/AGENTS.md`), pastTwo, { turnStartedAt: turnStart }),
+    null,
+  );
+
+  // File in a DIFFERENT worktree or repo -> never hits cache
+  assert.equal(
+    findFileChangeTurnCache(
+      fileChange("/home/bb/Development/OpenSource/bb-plugins/bb-plugin-voice-input/.worktrees/other-branch/src/a.ts"),
+      pastTwo,
+      { turnStartedAt: turnStart },
+    ),
+    null,
+  );
+  assert.equal(
+    findFileChangeTurnCache(fileChange("/home/bb/Development/Projects/Other/src/a.ts"), pastTwo, { turnStartedAt: turnStart }),
+    null,
+  );
+
+  // New user turn -> resets cache
+  assert.equal(
+    findFileChangeTurnCache(fileChange(`${wtRoot}/src/a.ts`), pastTwo, { turnStartedAt: 1500 }),
+    null,
+  );
+
+  // Any denial in the same root during this turn -> disables root cache for the turn
+  const withDeny = [
+    ...pastTwo,
+    { at: 1300, decision: "deny", by: "user", request: fileChange(`${wtRoot}/src/bad.ts`) },
+  ];
+  assert.equal(
+    findFileChangeTurnCache(fileChange(`${wtRoot}/tests/settings.test.ts`), withDeny, { turnStartedAt: turnStart }),
+    null,
+  );
+});

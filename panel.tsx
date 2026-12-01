@@ -52,6 +52,7 @@ const STAGE_LABEL: Record<string, string> = {
   guarded: "Deny unless I ask",
   "allow-rule": "Rule",
   precedent: "Allowed before",
+  inspect: "Script inspect",
   "pre-screen": "Pre-screen",
   queue: "Queue",
   reviewer: "Reviewer",
@@ -61,6 +62,12 @@ const STEP_RESULT_LABEL: Record<string, string> = {
   "skipped-cooldown": "skipped (paused)",
   "skipped-pool-exhausted": "skipped (pool exhausted)",
   "skipped-unhealthy": "skipped (unavailable)",
+  "skipped-script": "skipped (local script)",
+  "allow-file": "same file in turn",
+  "allow-root": "same project in turn",
+  prefetched: "pre-fetched",
+  "model-requested": "requested by reviewer",
+  "model-blocked": "blocked",
 };
 
 function seconds(ms: number | null): string | null {

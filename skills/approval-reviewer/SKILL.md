@@ -29,6 +29,7 @@ bb approval-reviewer on|off|default [--thread <id>]    # per-thread switch
 bb approval-reviewer check "<command>"                 # which rule decides a command
 bb approval-reviewer reviewer [<provider>/<model> [<reasoning>] | same-as-thread | rules-only]
 bb approval-reviewer fallback [add <provider>/<model> [<reasoning>] | remove <index|provider/model> | clear | reset] [--json]
+bb approval-reviewer inspect [off|prefetch|hybrid] [--pre-screen skip|send|command-only] [--json]
 bb approval-reviewer providers [<provider> manual|auto on|off | <provider> default]
                                                        # where each provider is reviewed
 bb approval-reviewer pre-screen [off|<service> [<model>|default]] [--below 0.05]
@@ -69,6 +70,13 @@ Without `--thread` the current thread (`BB_THREAD_ID`) is used.
    деплой count)
    (about 6,000 characters in all), plus up to five earlier decisions on the
    same program or tool. Agent messages and tool output are never included.
+   When a command runs a local script, Python module (`python -m pkg.mod`),
+   `package.json` script, `Makefile` target or `just` recipe, the plugin
+   deterministically pre-fetches the entrypoint code (inside the workspace or
+   `/tmp`, never secrets/keys/binaries) as untrusted data for both pre-screen
+   and reviewer. If the model still needs to read an imported workspace file,
+   it may request one controlled `inspect` round (up to 3 workspace files,
+   filtered by the plugin; the reviewer still has no direct tools).
    A request the user already allowed verbatim in this thread (same directory;
    for a tool, same arguments) is allowed again without the model ("by
    precedent"), except a "deny unless I ask" action. The policy part of the prompt is

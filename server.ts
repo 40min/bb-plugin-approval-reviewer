@@ -1703,12 +1703,18 @@ export default async function plugin(bb: BbPluginApi) {
     });
   }
 
-  async function dropReviewer(entry: PooledReviewer) {
+  async function dropReviewer(entry: PooledReviewer, disposal: "await" | "background" = "await") {
     // After a reload the new plugin owns the pool and its threads.
     if (disposed) return;
     const index = pool.indexOf(entry);
     if (index >= 0) pool.splice(index, 1);
     await savePool();
+    if (disposal === "background") {
+      // Stopping a hung provider can take tens of seconds. Do not spend the
+      // remaining fallback budget waiting for that cleanup to finish.
+      void disposeReviewer(entry.threadId);
+      return;
+    }
     await disposeReviewer(entry.threadId);
   }
 
@@ -1869,7 +1875,7 @@ export default async function plugin(bb: BbPluginApi) {
         const state = await bb.sdk.threads.get({ threadId: warm.threadId }).catch(() => null);
         if (!isWarmThreadReusable(state)) {
           bb.log.info(`dropping non-reusable warm reviewer ${warm.threadId} (status=${state?.status ?? "missing"})`);
-          await dropReviewer(warm);
+          await dropReviewer(warm, "background");
           continue;
         }
         const { text } = await askReviewer(warm, prompt, attemptEnd, target, startedAt, trace, signal, fallbackIndex, "warm");
@@ -1887,7 +1893,7 @@ export default async function plugin(bb: BbPluginApi) {
         const timedOut = error instanceof ReviewerTurnError && error.timedOut;
         const inspected = await inspectFailedReviewerThread(warm.threadId, afterSeq, errorText(error), timedOut);
         bb.log.warn(`warm reviewer (${formatReviewerTarget(target)}) failed [${inspected.classified.kind}]: ${inspected.classified.reason}`);
-        await dropReviewer(warm);
+        await dropReviewer(warm, "background");
         if (!inspected.classified.retryWarmAsCold || Date.now() >= attemptEnd) {
           throw new AttemptFailedError({
             classified: inspected.classified,
@@ -1951,8 +1957,8 @@ export default async function plugin(bb: BbPluginApi) {
       }
       const timedOut = error instanceof ReviewerTurnError && error.timedOut;
       const inspected = await inspectFailedReviewerThread(entry.threadId, 0, errorText(error), timedOut);
-      // Delete the failed hidden thread after inspecting its events so provider-retry never re-runs it in the background.
-      await dropReviewer(entry);
+      // Inspect first, then stop and delete without blocking a fallback attempt.
+      await dropReviewer(entry, "background");
       throw new AttemptFailedError({
         classified: inspected.classified,
         poolAvailability: inspected.poolAvailability,

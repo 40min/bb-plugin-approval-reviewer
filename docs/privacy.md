@@ -14,11 +14,14 @@ not isolate Codex or defend the BB management API against a malicious worker.
 - Replace unconditional full first/latest user messages with bounded relevant
   action/permission excerpts, retaining chronological grants and later refusals.
   Omit thread titles and unnecessary free-form context. Missing material facts mean
-  ask, never inferred permission. Preserve useful action semantics.
+  ask, never inferred permission. An always-allow rule is the user's own standing
+  decision: a matching request is allowed without these checks, and only always-deny
+  and deny-unless-I-ask rules take precedence. Preserve useful action semantics.
 - Keep bounded inspection of scripts referenced by the command, including concrete
   /tmp bundle scripts. Do not grant the reviewer arbitrary /tmp reads or recursively
   inspect neighboring files. Preserve sensitive-file/binary checks. Missing,
-  blocked, truncated or redacted material script information must not auto-allow.
+  blocked, truncated or redacted material script information must not auto-allow
+  through the model, the pre-screen or a same-request shortcut.
 - Keep current provider integration, rules, and permission transport. Do not add
   providers, infrastructure, dependencies, isolation or management-API controls.
 

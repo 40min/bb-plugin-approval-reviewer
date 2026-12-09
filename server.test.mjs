@@ -169,7 +169,7 @@ test("server: unrelated or budget-incomplete intent asks before precedent shortc
   }
 });
 
-test("server: unread, blocked, binary, truncated and materially masked scripts ask before explicit allow rules", async (t) => {
+test("server: unread, blocked, binary, truncated and materially masked scripts ask without an allow rule", async (t) => {
   const path = "/tmp/bb-synthetic-bundle.sh";
   const body = "SYNTHETIC_MULTILINE_SECRET_".repeat(500);
   const cases = [
@@ -184,7 +184,7 @@ test("server: unread, blocked, binary, truncated and materially masked scripts a
   ];
   for (const [label, target, content] of cases) await t.test(label, async (t) => {
     const line = `bash ${target}`;
-    const h = await harness(t, { messages: ["Run the script."], files: { [target]: content }, model: true, config: { allowRules: `command(${line})` } });
+    const h = await harness(t, { messages: ["Run the script."], files: { [target]: content }, model: true });
     const trace = await h.review(approval(line));
     assert.equal(trace.decision, "ask");
     assert.match(trace.reason, /script content.*missing, blocked, truncated or materially hidden/);
@@ -193,33 +193,66 @@ test("server: unread, blocked, binary, truncated and materially masked scripts a
     assertMasked(h.capture, ["SYNTHETIC_MULTILINE_SECRET_"]);
     if (label === "blocked") assert.deepEqual(h.capture.reads, []);
   });
+  await t.test("an explicit allow rule allows the same command without reading the script", async (t) => {
+    const line = `bash ${path}`;
+    const h = await harness(t, { messages: ["Run the script."], model: true, config: { allowRules: `command(${line})` } });
+    const trace = await h.review(approval(line));
+    assert.equal(trace.decision, "allow");
+    assert.equal(trace.by, "rule");
+    assert.deepEqual(h.capture.reads, []);
+    assert.equal(h.capture.spawns.length, 0);
+    assert.deepEqual(h.capture.resolutions[0].resolution, { decision: "allow_once", grantedPermissions: null });
+    assertMasked(h.capture, ["SYNTHETIC_MULTILINE_SECRET_"]);
+  });
 });
 
-test("server: inspection-off still asks for command scripts before an allow rule", async (t) => {
-  const h = await harness(t, { config: { allowRules: "command(bash /tmp/bb-synthetic-bundle.sh)", scriptInspect: { mode: "off", preScreen: "skip" } } });
-  const trace = await h.review(approval("bash /tmp/bb-synthetic-bundle.sh"));
-  assert.equal(trace.decision, "ask");
-  assert.deepEqual(h.capture.reads, []);
-  assert.deepEqual(h.capture.resolutions, []);
+test("server: inspection-off asks for command scripts without an allow rule and allows by rule with one", async (t) => {
+  await t.test("without an allow rule", async (t) => {
+    const h = await harness(t, { config: { scriptInspect: { mode: "off", preScreen: "skip" } } });
+    const trace = await h.review(approval("bash /tmp/bb-synthetic-bundle.sh"));
+    assert.equal(trace.decision, "ask");
+    assert.deepEqual(h.capture.reads, []);
+    assert.deepEqual(h.capture.resolutions, []);
+  });
+  await t.test("with an explicit allow rule", async (t) => {
+    const h = await harness(t, { config: { allowRules: "command(bash /tmp/bb-synthetic-bundle.sh)", scriptInspect: { mode: "off", preScreen: "skip" } } });
+    const trace = await h.review(approval("bash /tmp/bb-synthetic-bundle.sh"));
+    assert.equal(trace.decision, "allow");
+    assert.equal(trace.by, "rule");
+    assert.deepEqual(h.capture.reads, []);
+    assert.deepEqual(h.capture.resolutions[0].resolution, { decision: "allow_once", grantedPermissions: null });
+  });
 });
 
-test("server: literal credential masking allows a fully inspected explicit /tmp script and preserves raw operation", async (t) => {
+test("server: literal credential masking allows an explicit /tmp command by rule without reading the script", async (t) => {
   const path = "/tmp/bb-synthetic-bundle.sh";
   const line = `TOKEN=synthetic-original bash ${path}`;
   const h = await harness(t, { files: { [path]: "TOKEN=synthetic-script npm test" }, config: { allowRules: `command(${line})` } });
   const trace = await h.review(approval(line));
   assert.equal(trace.decision, "allow");
-  assert.deepEqual(h.capture.reads, [path]);
-  assert.equal(h.capture.resolutions[0].resolution.decision, "allow_once");
+  assert.equal(trace.by, "rule");
+  assert.deepEqual(h.capture.reads, []);
+  assert.deepEqual(h.capture.resolutions[0].resolution, { decision: "allow_once", grantedPermissions: null });
   assertMasked(h.capture, ["synthetic-original", "synthetic-script", "synthetic-agent-reason"]);
 });
 
-test("server: materially hidden command expansions ask even with an explicit allow rule", async (t) => {
+test("server: materially hidden command expansions allow by rule with an explicit rule and ask without one", async (t) => {
   const line = 'TOKEN="$(node scripts/side-effect.js)" git status';
-  const h = await harness(t, { config: { allowRules: `command(${line})` } });
-  const trace = await h.review(approval(line));
-  assert.equal(trace.decision, "ask");
-  assert.equal(h.capture.resolutions.length, 0);
+  await t.test("with an explicit allow rule", async (t) => {
+    const h = await harness(t, { config: { allowRules: `command(${line})` } });
+    const trace = await h.review(approval(line));
+    assert.equal(trace.decision, "allow");
+    assert.equal(trace.by, "rule");
+    assert.deepEqual(h.capture.resolutions[0].resolution, { decision: "allow_once", grantedPermissions: null });
+    assert.equal(h.capture.spawns.length, 0);
+  });
+  await t.test("without an allow rule", async (t) => {
+    const h = await harness(t, {});
+    const trace = await h.review(approval(line));
+    assert.equal(trace.decision, "ask");
+    assert.equal(h.capture.resolutions.length, 0);
+    assert.equal(h.capture.spawns.length, 0);
+  });
 });
 
 test("server: allowed permission grants retain the exact original filesystem and network permissions", async (t) => {
@@ -262,12 +295,25 @@ test("server: sanitized manifest scripts remain parseable and inspect only the c
   assertMasked(h.capture, ["synthetic-manifest", "PRIVATE_UNSELECTED_RECIPE", "PRIVATE_MANIFEST_DESCRIPTION"]);
 });
 
-test("server: later refusals reach the reviewer chronologically instead of a static allow shortcut", async (t) => {
+test("server: an explicit allow rule allows a push before later refusals reach the reviewer", async (t) => {
+  const recent = "Do not push until I approve again.";
+  const h = await harness(t, {
+    messages: [`My therapist appointment is Thursday. ${recent}`, "You may push to main after tests pass."],
+    config: { allowRules: "command(git push)" }, model: true,
+  });
+  const trace = await h.review(approval("git push origin main"));
+  assert.equal(trace.decision, "allow");
+  assert.equal(trace.by, "rule");
+  assert.equal(h.capture.spawns.length, 0);
+  assert.deepEqual(h.capture.resolutions[0].resolution, { decision: "allow_once", grantedPermissions: null });
+  assertMasked(h.capture, ["therapist", "PRIVATE_THREAD_TITLE", "Synthetic private agent sentence", "synthetic-agent-reason"]);
+});
+
+test("server: later refusals reach the reviewer chronologically without an allow rule", async (t) => {
   const old = "You may push to main after tests pass.";
   const recent = "Do not push until I approve again.";
   const h = await harness(t, {
-    messages: [`My therapist appointment is Thursday. ${recent}`, old],
-    config: { allowRules: "command(git push)" }, model: true,
+    messages: [`My therapist appointment is Thursday. ${recent}`, old], model: true,
     replies: [JSON.stringify({ decision: "deny", reason: "The later message refuses this push" })],
   });
   const trace = await h.review(approval("git push origin main"));

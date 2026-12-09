@@ -2354,6 +2354,13 @@ export default async function plugin(bb: BbPluginApi) {
       }
       guarded = { rule: guardedRule.source, userWords };
     }
+    if (!guarded) {
+      const ruled = applyRules(request, allow.rules, []);
+      if (ruled) {
+        trace.steps.push({ stage: "allow-rule", result: ruled.decision, detail: { rule: ruled.rule.source } });
+        return { decision: ruled.decision, by: "rule", reason: `Matches rule ${ruled.rule.source}` };
+      }
+    }
     const { messages, past, latestUserAt } = await context.load();
     const user = selectUserContext(messages, request);
     const precedents = findPrecedents(request, past);
@@ -2372,8 +2379,9 @@ export default async function plugin(bb: BbPluginApi) {
       ? { files: [], incomplete: hasScriptTargets }
       : await preFetchCommandFiles(request, envInfo, trace, signal);
     const inspectedFiles = inspection.files;
-    // These checks precede EVERY positive shortcut, including explicit allow
-    // rules and same-request/file-change caches. Hard denials above stay exact.
+    // These checks precede the remaining positive shortcuts (same-request and
+    // file-change caches, pre-screen and model). An always-allow rule does not
+    // pass through them: it has already been applied above.
     if (requestPrivacyIncomplete(request) || inspection.incomplete) {
       const reason = inspection.incomplete
         ? "Necessary referenced script content is missing, blocked, truncated or materially hidden; please review it."
@@ -2381,15 +2389,8 @@ export default async function plugin(bb: BbPluginApi) {
       trace.steps.push({ stage: "inspect", result: "ask-incomplete", detail: { reason } });
       return { decision: "ask", by: "rule", reason };
     }
-    if (!guarded && !user.requiresReview && !user.incomplete) {
-      const ruled = applyRules(request, allow.rules, []);
-      if (ruled) {
-        trace.steps.push({ stage: "allow-rule", result: ruled.decision, detail: { rule: ruled.rule.source } });
-        return { decision: ruled.decision, by: "rule", reason: `Matches rule ${ruled.rule.source}` };
-      }
-    }
-    // A configured static allow rule above is itself authorization. Without
-    // one, missing intent cannot authorize caches or model/pre-screen inference.
+    // Without a matching always-allow rule, missing intent cannot authorize
+    // caches or model/pre-screen inference.
     if (!user.sufficient || user.incomplete) {
       const reason = "Relevant intent is insufficient, omitted or materially hidden; please review this request.";
       trace.steps.push({ stage: "inspect", result: "ask-incomplete", detail: { reason } });

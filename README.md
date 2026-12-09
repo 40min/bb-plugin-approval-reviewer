@@ -41,7 +41,8 @@ reviewer settles it the way Claude Code and Codex Auto do:
     `Basic`, URL userinfo) are masked before the reviewer, the pre-screen, the
     review history or the log see them. When the relevant intent or a
     referenced script is missing, truncated, blocked or partly hidden by
-    masking, the plugin asks you instead of guessing. Agent text and command
+    masking, the plugin asks you instead of guessing. A request that matches one of
+    your always-allow rules is still allowed immediately. Agent text and command
     output are left out, so they cannot talk the reviewer into anything. When a
    command invokes a local script (`python`, `node`, `bash`, `./script.sh`,
    `python -m pkg.mod`, `npm run`, `make`, `just`), the plugin automatically

@@ -32,12 +32,17 @@ reviewer settles it the way Claude Code and Codex Auto do:
    is unavailable, the reviewer automatically fails over to the next model and
    pauses the failing one until its reset time (letting Account Pooler exhaust
    its own accounts first for pooled providers).
-   The model reads your own words, not the agent's: your latest message, the
-   start of your first one, and from the messages in between only the
-   sentences about this action or about permission ("you may push to main",
-   "never touch prod", «запушь в main», «старые сборки можно удалять»), in
-   English and Russian, about 6,000 characters at most. Agent text and command
-   output are left out, so they cannot talk the reviewer into anything. When a
+    The model reads your own words, not the agent's, and only the relevant
+    parts: sentences across the thread that mention this action or grant or
+    refuse permission ("you may push to main", "never touch prod"), in English
+    and Russian, at most 2,000 characters. Your latest and first messages are
+    not sent in full, and thread titles and unrelated sentences are left out.
+    Credential values (tokens, keys, passwords, `Authorization: Bearer` and
+    `Basic`, URL userinfo) are masked before the reviewer, the pre-screen, the
+    review history or the log see them. When the relevant intent or a
+    referenced script is missing, truncated, blocked or partly hidden by
+    masking, the plugin asks you instead of guessing. Agent text and command
+    output are left out, so they cannot talk the reviewer into anything. When a
    command invokes a local script (`python`, `node`, `bash`, `./script.sh`,
    `python -m pkg.mod`, `npm run`, `make`, `just`), the plugin automatically
    pre-fetches its source (strictly filtered — no `.env`, keys, secrets or

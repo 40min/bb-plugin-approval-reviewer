@@ -888,3 +888,83 @@ test("server: chained relative cd inspects the shell directory instead of a cwd-
     assert.ok(!h.capture.reads.includes(decoy), "must not inspect the cwd-relative decoy");
   });
 });
+
+
+test("server: real Codex literal bash wrapper allows git status by static rule without reads or reviewer", async (t) => {
+  const line = "/bin/bash -lc 'git status --short'";
+  const payload = approval(line);
+  const original = structuredClone(payload);
+  const h = await harness(t, { model: true, config: { allowRules: "command(git status)" } });
+  const trace = await h.review(payload);
+  assert.equal(trace.decision, "allow");
+  assert.equal(trace.by, "rule");
+  assert.deepEqual(h.capture.reads, []);
+  assert.deepEqual(h.capture.spawns, []);
+  assert.deepEqual(h.capture.sends, []);
+  assert.deepEqual(h.capture.resolutions[0].resolution, { decision: "allow_once", grantedPermissions: null });
+  assert.deepEqual(payload, original);
+});
+
+test("server: deny and guarded rules beat exact wrapper allows for the wrapper and second body command", async (t) => {
+  const line = "/bin/bash -lc 'git status; sudo true'";
+  for (const field of ["denyRules", "guardedRules"]) for (const target of ["bash", "sudo"]) {
+    await t.test(`${field}: ${target}`, async (t) => {
+      const h = await harness(t, { model: true, config: { allowRules: `command(${line})`, [field]: `command(${target})` } });
+      const trace = await h.review(approval(line));
+      assert.equal(trace.decision, "deny");
+      assert.equal(trace.by, "rule");
+      assert.deepEqual(h.capture.reads, []);
+      assert.deepEqual(h.capture.spawns, []);
+      assert.equal(h.capture.resolutions[0].resolution.decision, "deny");
+    });
+  }
+});
+
+test("server: wrapped scripts inspect the actual child directory and missing scripts ask before a positive reviewer", async (t) => {
+  const line = "/bin/bash -lc 'cd /workspace/subdir && bash check.sh'";
+  const real = "/workspace/subdir/check.sh";
+  const decoy = "/workspace/check.sh";
+  for (const present of [false, true]) await t.test(present ? "real script present" : "only wrong-directory script present", async (t) => {
+    const h = await harness(t, {
+      messages: ["Run bash check.sh."], model: true, replies: [allowReply],
+      files: { [decoy]: "echo harmless decoy", ...(present ? { [real]: "echo harmless real" } : {}) },
+    });
+    const trace = await h.review(approval(line));
+    assert.deepEqual(h.capture.reads, [real]);
+    assert.equal(trace.decision, present ? "allow" : "ask");
+    assert.equal(h.capture.spawns.length, present ? 1 : 0);
+    assert.equal(h.capture.resolutions.length, present ? 1 : 0);
+  });
+});
+
+test("server: unsupported wrappers ask before model allows with inspection enabled or off", async (t) => {
+  for (const mode of ["auto", "off"]) for (const line of ['bash -c "$COMMAND"', "bash -xc 'git status'", "bash -c 'git status' positional"]) {
+    await t.test(`${mode}: ${line}`, async (t) => {
+      const h = await harness(t, {
+        messages: ["Run bash git status."], model: true, replies: [allowReply],
+        config: { scriptInspect: { mode }, allowRules: "command(bash)\ncommand(git status)" },
+      });
+      const trace = await h.review(approval(line));
+      assert.equal(trace.decision, "ask");
+      assert.deepEqual(h.capture.spawns, []);
+      assert.deepEqual(h.capture.resolutions, []);
+    });
+  }
+});
+
+test("server: unsupported shell bodies in selected package, make and just recipes remain incomplete", async (t) => {
+  const recipe = 'bash -c "$COMMAND"';
+  const cases = [
+    ["npm run deploy", "/workspace/package.json", JSON.stringify({ scripts: { deploy: recipe } })],
+    ["make deploy", "/workspace/Makefile", `deploy:\n\t${recipe}\n`],
+    ["just deploy", "/workspace/justfile", `deploy:\n  ${recipe}\n`],
+  ];
+  for (const [line, path, content] of cases) await t.test(line, async (t) => {
+    const h = await harness(t, { messages: [`Run ${line}.`], files: { [path]: content }, model: true, replies: [allowReply] });
+    const trace = await h.review(approval(line));
+    assert.equal(trace.decision, "ask", "a parsed recipe alone cannot establish its dynamic shell body");
+    assert.deepEqual(h.capture.reads, [path]);
+    assert.deepEqual(h.capture.spawns, []);
+    assert.deepEqual(h.capture.resolutions, []);
+  });
+});

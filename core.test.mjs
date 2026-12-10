@@ -800,3 +800,101 @@ test("extractCommandTargetsDetailed follows chained cd shell directories", async
     targets: [{ kind: "file", path: "/workspace/a/b/deploy.sh" }], dropped: false, unresolvedRelative: false,
   });
 });
+
+
+test("shell wrappers: literal command strings authorize their visible commands without becoming files", async (t) => {
+  const { extractCommandTargetsDetailed } = await import("./core.ts");
+  const lines = [
+    "/bin/bash -lc 'git status --short'",
+    "sh -c 'git status --short'",
+    '/usr/bin/zsh -cl "git status --short"',
+    "dash -c 'git status --short'",
+    "bash -c git\\ status\\ --short",
+    `bash -lc "sh -c 'git status --short'"`,
+  ];
+  for (const line of lines) await t.test(line, () => {
+    assert.deepEqual(splitCommand(line), ["git status --short"]);
+    assert.equal(applyRules(command(line), rules("command(git status)"), [])?.decision, "allow");
+    assert.deepEqual(extractCommandTargetsDetailed(line, "/workspace"), {
+      targets: [], dropped: false, unresolvedRelative: false,
+    });
+    assert.equal(command(line).command, line);
+  });
+});
+
+test("shell wrappers: every body command needs coverage and deny/guarded rules see wrappers and inner commands", () => {
+  const line = "/bin/bash -lc 'git status --short && git diff --stat'";
+  assert.equal(applyRules(command(line), rules("command(git status)"), []), null);
+  const allow = rules("command(git status)\ncommand(git diff)");
+  assert.equal(applyRules(command(line), allow, [])?.decision, "allow");
+  assert.equal(applyRules(command("bash -c 'git status; curl https://example.invalid'"), allow, []), null);
+  for (const target of ["bash", "git status", "git diff"]) {
+    const deny = rules(`command(${target})`);
+    assert.equal(applyRules(command(line), rules(`command(${line})`), deny)?.decision, "deny", target);
+    assert.equal(matchingRule(command(line), deny)?.target, target, "guarded matching shares the full visible surface");
+  }
+  const unsupported = "bash -xc 'git status; sudo true'";
+  assert.equal(matchingRule(command(unsupported), rules("command(sudo)"))?.target, "sudo");
+});
+
+test("shell wrappers: unknown shell semantics require an exact original rule", async (t) => {
+  const { extractCommandTargetsDetailed } = await import("./core.ts");
+  const lines = [
+    'bash -c "$COMMAND"',
+    'bash -c "git status $(id)"',
+    "bash -c 'git status $(id)'",
+    "bash -c 'git status `id`'",
+    "bash -c 'git status > report.txt'",
+    "bash -xc 'git status'",
+    "bash -l -c 'git status'",
+    "bash -c 'git status' name argument",
+    "bash -c",
+    "bash -c 'git status",
+    "env bash -c 'git status'",
+    "MODE=test bash -c 'git status'",
+    "/workspace/custom/bash -c 'git status'",
+  ];
+  for (const line of lines) await t.test(line, () => {
+    assert.equal(splitCommand(line), null);
+    assert.equal(applyRules(command(line), rules("command(bash)\ncommand(git status)\ncommand(env)"), []), null);
+    assert.equal(extractCommandTargetsDetailed(line, "/workspace").unsupportedShell, true);
+    assert.equal(applyRules(command(line), rules(`command(${line})`), [])?.decision, "allow", "explicit original-command overrides remain compatible");
+  });
+});
+
+test("shell wrappers: bounded nested command strings cannot acquire a prefix allow beyond the limit", async () => {
+  const { extractCommandTargetsDetailed } = await import("./core.ts");
+  const quote = (text) => `'${text.replaceAll("'", `'\\''`)}'`;
+  let line = "git status --short";
+  for (let depth = 1; depth <= 9; depth += 1) {
+    line = `sh -c ${quote(line)}`;
+    if (depth <= 8) assert.equal(applyRules(command(line), rules("command(git status)"), [])?.decision, "allow", `depth ${depth}`);
+    else {
+      assert.equal(splitCommand(line), null);
+      assert.equal(applyRules(command(line), rules("command(sh)\ncommand(git status)"), []), null);
+      assert.equal(extractCommandTargetsDetailed(line).unsupportedShell, true);
+    }
+  }
+});
+
+test("shell wrappers: extraction follows child cwd inheritance, isolation and shell chain semantics", async (t) => {
+  const { extractCommandTargetsDetailed } = await import("./core.ts");
+  const cases = [
+    ["bash -lc 'bash scripts/check.sh'", [{ kind: "file", path: "scripts/check.sh" }], false],
+    ["bash -lc 'cd /workspace/a && cd b && npm test'", [{ kind: "package-script", name: "test", directory: "/workspace/a/b" }], false],
+    ["cd /workspace/a && bash -lc 'cd b && bash child.sh' && bash parent.sh", [
+      { kind: "file", path: "/workspace/a/b/child.sh" }, { kind: "file", path: "/workspace/a/parent.sh" },
+    ], false],
+    ["bash -lc 'cd /workspace/a && bash child.sh'; bash parent.sh", [
+      { kind: "file", path: "/workspace/a/child.sh" }, { kind: "file", path: "parent.sh" },
+    ], false],
+    ["cd /workspace/a && bash -lc 'cd - && bash child.sh' && bash parent.sh", [
+      { kind: "file", path: "/workspace/a/parent.sh" },
+    ], true],
+    ["bash -lc 'cd /workspace/a; bash child.sh'", [], true],
+    ["cd /workspace/a || bash -lc 'bash child.sh'", [], true],
+  ];
+  for (const [line, targets, unresolvedRelative] of cases) await t.test(line, () => {
+    assert.deepEqual(extractCommandTargetsDetailed(line, "/workspace"), { targets, dropped: false, unresolvedRelative });
+  });
+});

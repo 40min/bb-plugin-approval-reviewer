@@ -28,6 +28,13 @@ not isolate Codex or defend the BB management API against a malicious worker.
   which receives the cancellation, or stays with the user when no model answers.
   A newer action-specific message resumes normal assessment; an action-specific
   stop ("Stop the test server") cancels nothing else.
+- Use the same literal shell-body parsing for rules and inspection: `sh`, `bash`,
+  `zsh` and `dash` with `-c`, `-lc` or `-cl`, including standard absolute
+  shell paths. A rule-based allow must cover every inner command; deny and
+  guarded rules also see nested bodies. Dynamic bodies, extra arguments/options and unsupported
+  syntax ask unless an existing exact always-allow rule names the original
+  command; deny and guarded rules retain precedence. Execute the original
+  operation unchanged.
 - Keep bounded inspection of scripts referenced by the command, including concrete
   /tmp bundle scripts. Do not grant the reviewer arbitrary /tmp reads or recursively
   inspect neighboring files. Preserve sensitive-file/binary checks. The inspection
@@ -37,9 +44,10 @@ not isolate Codex or defend the BB management API against a malicious worker.
   package scripts, `make` targets and `just` recipes. At most 3 scripts are read;
   a fourth target is reported and asks. Relative targets — and the package
   scripts, make targets, just recipes and python modules they name — are
-  resolved against a plain `cd <directory> &&` earlier in the same command;
-  when that effective location cannot be established (including `cd -`), the
-  inspection is incomplete and asks. A make or
+  resolved against a plain `cd <directory> &&` earlier in the same command.
+  A child shell inherits that directory; its own `cd` changes only its body,
+  not following parent-shell targets. If that effective location cannot be
+  established (including `cd -`), the inspection is incomplete and asks. A make or
   just recipe cut at the 40-line bound is marked, not silently cut, and counts as
   incomplete. Missing, blocked, truncated or redacted material script information
   must not auto-allow through the model, the pre-screen or a same-request shortcut.

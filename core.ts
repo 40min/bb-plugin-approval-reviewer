@@ -165,35 +165,158 @@ function globToRegExp(glob: string): RegExp {
 const HIDDEN_EXECUTION = /\$\(|`|<\(|>\(|=\(|\beval\b|\bsource\b|(^|[\s;&|])\.\s/;
 /** Options that make a reading command write a file (`git diff --output=…`), which a prefix rule cannot vouch for. */
 const WRITES_FILE_OPTION = /(^|\s)--output(=|\s|$)/;
-/** Between simple commands: and/or lists, pipes, `;`, a background `&` and a new line. */
-const COMMAND_SEPARATORS = /\s*(?:&&|\|\||\|&|;|\||&|\r?\n|\r)\s*/;
-const LINE_CONTINUATION = /\\\r?\n/g;
-/** Redirections that only merge or drop output (`2>&1`, `>/dev/null`); they write no file. */
-const HARMLESS_REDIRECT = /\s*(?:\d*>&\d+|&>>?\s*\/dev\/null|\d*>>?\s*\/dev\/null|\d*<\s*\/dev\/null)(?=$|[\s;&|])/g;
-
-/** The line as the shell reads it: a backslash-newline joins the two lines with nothing between. */
-function unwrapLines(command: string): string {
-  return command.replace(LINE_CONTINUATION, "");
+interface ShellWord {
+  value: string;
+  /** False when the shell must expand the word before it can be understood. */
+  literal: boolean;
 }
 
-/** The simple commands of a line, whatever it hides; deny rules look at every one. */
+interface ShellPart {
+  raw: string;
+  words: ShellWord[];
+  /** Separator following this command, outside quotes. */
+  separator: string | null;
+  body?: ShellAnalysis;
+}
+
+interface ShellAnalysis {
+  parts: ShellPart[];
+  complete: boolean;
+}
+
+const COMMAND_SHELLS = new Set(["sh", "bash", "zsh", "dash"]);
+const MAX_SHELL_DEPTH = 8;
+
+/**
+ * A deliberately small shell lexer, not a shell interpreter. Quotes and escapes
+ * retain their meaning; only literal simple commands and lists are understood.
+ * Unknown syntax is retained for deny rules but cannot authorize a prefix allow.
+ */
+function analyzeShell(command: string, depth = 0): ShellAnalysis {
+  const text = command;
+  const parts: ShellPart[] = [];
+  let complete = true;
+  let raw = "";
+  let words: ShellWord[] = [];
+  let value = "";
+  let started = false;
+  let literal = true;
+  let quote: "'" | '"' | null = null;
+  const word = () => {
+    if (started) words.push({ value, literal });
+    value = ""; started = false; literal = true;
+  };
+  const part = (separator: string | null) => {
+    word();
+    if (words.length) parts.push({ raw: raw.replace(/^[ \t]+|[ \t]+$/g, ""), words, separator });
+    else if (separator && !/^[\r\n]+$/.test(separator)) complete = false;
+    raw = ""; words = [];
+  };
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i]!;
+    if (quote === "'") {
+      raw += ch;
+      if (ch === "'") quote = null;
+      else value += ch;
+      continue;
+    }
+    if (ch === "\\") {
+      const next = text[i + 1];
+      if (next === "\n" || (next === "\r" && text[i + 2] === "\n")) {
+        i += next === "\r" ? 2 : 1;
+        continue;
+      }
+      raw += ch;
+      if (next === undefined) { complete = false; continue; }
+      // In double quotes a backslash only quotes these special characters.
+      if (!quote || /[$\x60"\\]/.test(next)) {
+        raw += next; value += next; started = true; i += 1;
+      } else { value += ch; started = true; }
+      continue;
+    }
+    if (quote === '"') {
+      raw += ch;
+      if (ch === '"') quote = null;
+      else {
+        value += ch;
+        if (ch === "$" || ch === "\x60") literal = false;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch; raw += ch; started = true; continue;
+    }
+    // Consume harmless redirections as units, before '&' can look like a list.
+    const redirect = !started
+      ? /^(?:\d*>&\d+|&>>?\s*\/dev\/null|\d*>>?\s*\/dev\/null|\d*<\s*\/dev\/null)(?=$|[\s;&|])/.exec(text.slice(i))
+      : null;
+    if (redirect) { raw += " "; i += redirect[0].length - 1; continue; }
+    if (ch === "\r" || ch === "\0") complete = false;
+    if (/[;&|\r\n]/.test(ch)) {
+      const two = text.slice(i, i + 2);
+      const separator = ["&&", "||", "|&", "\r\n"].includes(two) ? two : ch;
+      part(separator); i += separator.length - 1; continue;
+    }
+    raw += ch;
+    if (/[ \t]/.test(ch)) { word(); continue; }
+    if (ch === "#" && !started) complete = false;
+    if (/[$\x60*?~[\]]/.test(ch)) literal = false;
+    if (/[<>(){}]/.test(ch)) complete = false;
+    value += ch; started = true;
+  }
+  if (quote) complete = false;
+  part(null);
+  if (parts.length && ["&&", "||", "|", "|&"].includes(parts.at(-1)!.separator ?? "")) complete = false;
+
+  for (const entry of parts) {
+    const tokens = entry.words.map((word) => word.value);
+    if (/^(?:if|then|else|elif|fi|for|while|until|do|done|case|esac|function|select|in|!|coproc)$/.test(tokens[0] ?? "")) complete = false;
+    const unwrapped = stripWrappers(tokens);
+    const offset = tokens.length - unwrapped.length;
+    const bin = unwrapped[0]?.replace(/^.*\//, "");
+    if (!bin || !COMMAND_SHELLS.has(bin)) continue;
+    const commandFlag = unwrapped.findIndex((token, index) => index > 0 && /^-[A-Za-z]*c[A-Za-z]*$/.test(token));
+    if (commandFlag < 0) continue; // An ordinary shell script, not a -c body.
+    const bodyIndex = offset + commandFlag + 1;
+    const body = entry.words[bodyIndex];
+    // Extra options, environment/wrapper semantics and positional parameters
+    // are intentionally not normalized. Still examine a literal body for deny.
+    const program = unwrapped[0]!;
+    const standardPath = !program.includes("/") || /^\/(?:bin|usr\/bin|usr\/local\/bin|opt\/homebrew\/bin)\/[^/]+$/.test(program);
+    const supported = standardPath && offset === 0 && commandFlag === 1 &&
+      ["-c", "-lc", "-cl"].includes(unwrapped[1]!) && tokens.length === 3;
+    if (!supported || !body?.literal || !entry.words.slice(0, bodyIndex).every((word) => word.literal)) complete = false;
+    if (!body?.literal || depth >= MAX_SHELL_DEPTH) { complete = false; continue; }
+    entry.body = analyzeShell(body.value, depth + 1);
+    complete &&= entry.body.complete;
+  }
+  if (parts.some((entry) => entry.words.some((word) => !word.literal))) complete = false;
+  return { parts, complete };
+}
+
+/** Splits a simple shell command without losing literal token boundaries. */
+function tokenizeSimpleCommand(part: string): string[] {
+  return analyzeShell(part).parts[0]?.words.map((word) => word.value) ?? [];
+}
+
+/** Both wrapper commands and their bodies matter to deny and guarded rules. */
 function commandParts(command: string): string[] {
-  return unwrapLines(command)
-    .replace(HARMLESS_REDIRECT, "")
-    .split(COMMAND_SEPARATORS)
-    .map((part) => part.trim())
-    .filter((part) => part !== "");
+  const collect = (analysis: ShellAnalysis): string[] =>
+    analysis.parts.flatMap((part) => [part.raw, ...(part.body ? collect(part.body) : [])]);
+  return collect(analyzeShell(command));
 }
 
 /**
- * Splits a command line into simple commands for allow rules. Returns null
- * when the line hides execution (substitution, eval) or writes a file with a
- * redirection, so prefix rules cannot vouch for it.
+ * Allow rules must cover every visible command in literal shell bodies.
+ * Unknown syntax, substitutions and file-writing options need an exact rule.
  */
 export function splitCommand(command: string): string[] | null {
-  if (HIDDEN_EXECUTION.test(unwrapLines(command))) return null;
-  const parts = commandParts(command);
-  if (parts.some((part) => part.includes(">") || WRITES_FILE_OPTION.test(part))) return null;
+  const analysis = analyzeShell(command);
+  if (!analysis.complete) return null;
+  const collect = (sequence: ShellAnalysis): string[] =>
+    sequence.parts.flatMap((part) => part.body ? collect(part.body) : [part.raw]);
+  const parts = collect(analysis);
+  if (parts.some((part) => HIDDEN_EXECUTION.test(part) || WRITES_FILE_OPTION.test(part))) return null;
   return parts;
 }
 
@@ -207,7 +330,7 @@ const WRAPPERS = new Set(["sudo", "doas", "env", "command", "exec", "nohup", "ti
  */
 function commandVariants(part: string): string[] {
   const variants = new Set([part]);
-  let tokens = part.split(/\s+/).filter((token) => token !== "");
+  let tokens = tokenizeSimpleCommand(part);
   for (let step = 0; step < 8 && tokens.length > 0; step += 1) {
     // VAR=value first: its value may hold a path (`PATH=/usr/bin`), which is not the program's directory.
     const assignment = /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[0]!);
@@ -222,9 +345,10 @@ function commandVariants(part: string): string[] {
 }
 
 function commandMatches(prefix: string, command: string): boolean {
+  if (prefix === command) return true;
   if (prefix === "*") return true;
   const words = prefix.split(/\s+/);
-  const tokens = command.split(/\s+/);
+  const tokens = tokenizeSimpleCommand(command);
   return words.every((word, index) => tokens[index] !== undefined && globToRegExp(word).test(tokens[index]!));
 }
 
@@ -249,6 +373,7 @@ function ruleMatches(rule: Rule, request: RequestSummary): boolean {
   switch (rule.action) {
     case "command": {
       if (request.command === null) return false;
+      if (rule.target === request.command) return true;
       const parts = splitCommand(request.command);
       if (parts === null) return rule.target === request.command;
       return parts.length > 0 && parts.every((part) => commandMatches(rule.target, part));
@@ -275,6 +400,7 @@ function ruleMatches(rule: Rule, request: RequestSummary): boolean {
  */
 function anyPartDenied(rule: Rule, request: RequestSummary): boolean {
   if (rule.action !== "command" || request.command === null) return ruleMatches(rule, request);
+  if (rule.target === request.command) return true;
   return commandParts(request.command).some((part) => commandVariants(part).some((variant) => commandMatches(rule.target, variant)));
 }
 
@@ -287,6 +413,8 @@ export function applyRules(
   const denied = deny.find((rule) => anyPartDenied(rule, request));
   if (denied) return { decision: "deny", rule: denied };
   if (request.command !== null) {
+    const exact = allow.find((rule) => rule.action === "command" && rule.target === request.command);
+    if (exact) return { decision: "allow", rule: exact };
     const parts = splitCommand(request.command);
     if (parts !== null && parts.length > 1) {
       const covering = parts.map((part) => allow.find((rule) => rule.action === "command" && commandMatches(rule.target, part)));
@@ -1484,37 +1612,6 @@ export type CommandInspectTarget =
 // be looked for there, not in the request's working directory.
 type ManifestInspectTarget = Exclude<CommandInspectTarget, { kind: "file" }>;
 
-/** Splits a simple shell command into tokens while stripping matching quotes. */
-function tokenizeSimpleCommand(part: string): string[] {
-  const tokens: string[] = [];
-  let current = "";
-  let quote: "'" | '"' | null = null;
-  for (let index = 0; index < part.length; index += 1) {
-    const ch = part[index]!;
-    if (quote) {
-      if (ch === quote) quote = null;
-      else if (ch === "\\" && quote === '"' && index + 1 < part.length) {
-        current += part[index + 1]!;
-        index += 1;
-      } else current += ch;
-    } else if (ch === "'" || ch === '"') {
-      quote = ch;
-    } else if (/\s/.test(ch)) {
-      if (current) {
-        tokens.push(current);
-        current = "";
-      }
-    } else if (ch === "\\" && index + 1 < part.length) {
-      current += part[index + 1]!;
-      index += 1;
-    } else {
-      current += ch;
-    }
-  }
-  if (current) tokens.push(current);
-  return tokens;
-}
-
 const PYTHON_BIN = /^python(\d+(\.\d+)*)?$/;
 const SCRIPT_RUNNERS = new Set(["node", "tsx", "ts-node", "bun", "bash", "sh", "zsh", "dash", "fish", "ruby", "perl", "php", "pwsh", "rscript"]);
 const INLINE_CODE_FLAGS = new Set(["-c", "-e", "--eval", "-p", "--print"]);
@@ -1561,6 +1658,8 @@ export interface CommandTargetExtraction {
   dropped: boolean;
   /** A relative file target ran after a `cd` whose directory could not be established. */
   unresolvedRelative: boolean;
+  /** Shell syntax or a command-string wrapper could not be established literally. */
+  unsupportedShell?: true;
 }
 
 /**
@@ -1603,148 +1702,172 @@ export function extractCommandTargetsDetailed(command: string, cwd?: string | nu
     return target;
   };
 
-  for (const part of commandParts(command)) {
-    const tokens = stripWrappers(tokenizeSimpleCommand(part));
-    if (tokens.length === 0) continue;
-    const rawBin = tokens[0]!;
-    const bin = rawBin.replace(/^.*\//, "").toLowerCase();
-
-    if (bin === "cd") {
-      // `cd -` (previous directory) cannot be established; the other unsafe
-      // forms are expansions and escapes. A plain path with hyphens is fine.
-      if (tokens.length === 2 && tokens[1] !== "-" && !/[$`~\\]/.test(tokens[1]!)) {
-        const directory = tokens[1]!;
-        const base: string | null | undefined = cdDirectory ?? (cdUnresolved ? null : cwd);
-        cdDirectory = directory.startsWith("/")
-          ? normalizePosix(directory)
-          : base ? normalizePosix(`${normalizePosix(base)}/${directory}`) : null;
-        cdUnresolved = cdDirectory === null;
-      } else {
+  const analysis = analyzeShell(command);
+  const unsupportedShell = !analysis.complete || commandParts(command).some((part) => HIDDEN_EXECUTION.test(part));
+  const visit = (sequence: ShellAnalysis) => {
+    let previousSeparator: string | null = null;
+    for (const entry of sequence.parts) {
+      // Across another list/pipeline, a preceding cd might have failed.
+      if (previousSeparator && previousSeparator !== "&&" && (cdDirectory !== null || cdUnresolved)) {
         cdDirectory = null;
         cdUnresolved = true;
       }
-      continue;
-    }
+      previousSeparator = entry.separator;
+      if (entry.body) {
+        // A child shell inherits cwd, but its cd cannot change the parent shell.
+        const savedDirectory = cdDirectory;
+        const savedUnresolved = cdUnresolved;
+        visit(entry.body);
+        cdDirectory = savedDirectory;
+        cdUnresolved = savedUnresolved;
+        continue;
+      }
+      const tokens = stripWrappers(entry.words.map((word) => word.value));
+      if (tokens.length === 0) continue;
+      const rawBin = tokens[0]!;
+      const bin = rawBin.replace(/^.*\//, "").toLowerCase();
 
-    if (PYTHON_BIN.test(bin)) {
-      for (let i = 1; i < tokens.length; i += 1) {
-        const tok = tokens[i]!;
-        if (tok === "-m" && tokens[i + 1]) {
-          const moduleTarget = relocateManifest({ kind: "python-module", module: tokens[i + 1]! });
-          if (moduleTarget) add(moduleTarget);
+      if (bin === "cd") {
+        // `cd -` (previous directory) cannot be established; the other unsafe
+        // forms are expansions and escapes. A plain path with hyphens is fine.
+        if (entry.separator === "&&" && tokens.length === entry.words.length && tokens.length === 2 && tokens[1] !== "-" && !/[$\x60~\\]/.test(tokens[1]!)) {
+          const directory = tokens[1]!;
+          const base: string | null | undefined = cdDirectory ?? (cdUnresolved ? null : cwd);
+          cdDirectory = directory.startsWith("/")
+            ? normalizePosix(directory)
+            : base ? normalizePosix(`${normalizePosix(base)}/${directory}`) : null;
+          cdUnresolved = cdDirectory === null;
+        } else {
+          cdDirectory = null;
+          cdUnresolved = true;
+        }
+        continue;
+      }
+
+      // Unsupported inline shell forms are never mistaken for a script filename.
+      if (COMMAND_SHELLS.has(bin) && tokens.slice(1).some((token) => /^-[A-Za-z]*c[A-Za-z]*$/.test(token))) continue;
+
+      if (PYTHON_BIN.test(bin)) {
+        for (let i = 1; i < tokens.length; i += 1) {
+          const tok = tokens[i]!;
+          if (tok === "-m" && tokens[i + 1]) {
+            const moduleTarget = relocateManifest({ kind: "python-module", module: tokens[i + 1]! });
+            if (moduleTarget) add(moduleTarget);
+            break;
+          }
+          if (tok.startsWith("-m") && tok.length > 2) {
+            const moduleTarget = relocateManifest({ kind: "python-module", module: tok.slice(2) });
+            if (moduleTarget) add(moduleTarget);
+            break;
+          }
+          if (INLINE_CODE_FLAGS.has(tok) || tok === "-") break;
+          if (tok.startsWith("-")) {
+            if (FLAGS_WITH_VALUE.has(tok)) i += 1;
+            continue;
+          }
+          addFile(tok);
           break;
         }
-        if (tok.startsWith("-m") && tok.length > 2) {
-          const moduleTarget = relocateManifest({ kind: "python-module", module: tok.slice(2) });
-          if (moduleTarget) add(moduleTarget);
+        continue;
+      }
+
+      if (bin === "deno" && tokens[1] === "run") {
+        for (let i = 2; i < tokens.length; i += 1) {
+          const tok = tokens[i]!;
+          if (tok.startsWith("-")) continue;
+          if (!/^https?:\/\//i.test(tok)) addFile(tok);
           break;
         }
-        if (INLINE_CODE_FLAGS.has(tok) || tok === "-") break;
-        if (tok.startsWith("-")) {
-          if (FLAGS_WITH_VALUE.has(tok)) i += 1;
+        continue;
+      }
+
+      if (SCRIPT_RUNNERS.has(bin)) {
+        if (bin === "bun" && tokens[1] === "run" && tokens[2]) {
+          const arg = tokens[2]!;
+          if (arg.includes("/") || SCRIPT_EXT.test(arg)) addFile(arg);
+          else {
+            const scriptTarget = relocateManifest({ kind: "package-script", name: arg });
+            if (scriptTarget) add(scriptTarget);
+          }
           continue;
         }
-        addFile(tok);
-        break;
+        for (let i = 1; i < tokens.length; i += 1) {
+          const tok = tokens[i]!;
+          if (INLINE_CODE_FLAGS.has(tok) || tok === "-") break;
+          // Executable preload files run with the program: they are inspect targets.
+          if (bin === "node") {
+            const preloadValue = /^(-r|--require|--import|--loader)=(.+)$/.exec(tok);
+            if (preloadValue) { addFile(preloadValue[2]!); continue; }
+            if (tok === "-r" || tok === "--require" || tok === "--import" || tok === "--loader") {
+              if (tokens[i + 1]) addFile(tokens[i + 1]!);
+              i += 1;
+              continue;
+            }
+          }
+          if (tok.startsWith("-")) {
+            if (FLAGS_WITH_VALUE.has(tok)) i += 1;
+            continue;
+          }
+          addFile(tok);
+          break;
+        }
+        continue;
       }
-      continue;
-    }
 
-    if (bin === "deno" && tokens[1] === "run") {
-      for (let i = 2; i < tokens.length; i += 1) {
-        const tok = tokens[i]!;
-        if (tok.startsWith("-")) continue;
-        if (!/^https?:\/\//i.test(tok)) addFile(tok);
-        break;
-      }
-      continue;
-    }
-
-    if (SCRIPT_RUNNERS.has(bin)) {
-      if (bin === "bun" && tokens[1] === "run" && tokens[2]) {
-        const arg = tokens[2]!;
-        if (arg.includes("/") || SCRIPT_EXT.test(arg)) addFile(arg);
-        else {
-          const scriptTarget = relocateManifest({ kind: "package-script", name: arg });
+      if (bin === "npm" || bin === "pnpm" || bin === "yarn") {
+        const sub = tokens[1];
+        if (!sub || sub.startsWith("-")) continue;
+        if (sub === "run" || sub === "run-script") {
+          const name = tokens.slice(2).find((tok) => !tok.startsWith("-"));
+          if (name) {
+            const scriptTarget = relocateManifest({ kind: "package-script", name });
+            if (scriptTarget) add(scriptTarget);
+          }
+        } else if (sub === "test" || sub === "start" || sub === "stop" || sub === "restart") {
+          const scriptTarget = relocateManifest({ kind: "package-script", name: sub });
+          if (scriptTarget) add(scriptTarget);
+        } else if ((bin === "pnpm" || bin === "yarn") && !["install", "add", "remove", "up", "update", "upgrade", "dlx", "init", "info", "list", "why", "audit", "outdated", "publish", "pack", "login", "whoami", "config", "store", "cache"].includes(sub)) {
+          const scriptTarget = relocateManifest({ kind: "package-script", name: sub });
           if (scriptTarget) add(scriptTarget);
         }
         continue;
       }
-      for (let i = 1; i < tokens.length; i += 1) {
-        const tok = tokens[i]!;
-        if (INLINE_CODE_FLAGS.has(tok) || tok === "-") break;
-        // Executable preload files run with the program: they are inspect targets.
-        if (bin === "node") {
-          const preloadValue = /^(-r|--require|--import|--loader)=(.+)$/.exec(tok);
-          if (preloadValue) { addFile(preloadValue[2]!); continue; }
-          if (tok === "-r" || tok === "--require" || tok === "--import" || tok === "--loader") {
-            if (tokens[i + 1]) addFile(tokens[i + 1]!);
-            i += 1;
+
+      if (bin === "make" || bin === "gmake") {
+        let targetName: string | null = null;
+        for (let i = 1; i < tokens.length; i += 1) {
+          const tok = tokens[i]!;
+          if (tok.startsWith("-")) {
+            if (FLAGS_WITH_VALUE.has(tok)) i += 1;
             continue;
           }
+          if (tok.includes("=")) continue;
+          targetName = tok;
+          break;
         }
-        if (tok.startsWith("-")) {
-          if (FLAGS_WITH_VALUE.has(tok)) i += 1;
-          continue;
-        }
-        addFile(tok);
-        break;
+        const mkTarget = relocateManifest({ kind: "make-target", name: targetName });
+        if (mkTarget) add(mkTarget);
+        continue;
       }
-      continue;
-    }
 
-    if (bin === "npm" || bin === "pnpm" || bin === "yarn") {
-      const sub = tokens[1];
-      if (!sub || sub.startsWith("-")) continue;
-      if (sub === "run" || sub === "run-script") {
-        const name = tokens.slice(2).find((tok) => !tok.startsWith("-"));
-        if (name) {
-          const scriptTarget = relocateManifest({ kind: "package-script", name });
-          if (scriptTarget) add(scriptTarget);
-        }
-      } else if (sub === "test" || sub === "start" || sub === "stop" || sub === "restart") {
-        const scriptTarget = relocateManifest({ kind: "package-script", name: sub });
-        if (scriptTarget) add(scriptTarget);
-      } else if ((bin === "pnpm" || bin === "yarn") && !["install", "add", "remove", "up", "update", "upgrade", "dlx", "init", "info", "list", "why", "audit", "outdated", "publish", "pack", "login", "whoami", "config", "store", "cache"].includes(sub)) {
-        const scriptTarget = relocateManifest({ kind: "package-script", name: sub });
-        if (scriptTarget) add(scriptTarget);
+      if (bin === "just") {
+        const recipe = tokens.slice(1).find((tok) => !tok.startsWith("-") && !tok.includes("=")) ?? null;
+        const recipeTarget = relocateManifest({ kind: "just-recipe", name: recipe });
+        if (recipeTarget) add(recipeTarget);
+        continue;
       }
-      continue;
-    }
 
-    if (bin === "make" || bin === "gmake") {
-      let targetName: string | null = null;
-      for (let i = 1; i < tokens.length; i += 1) {
-        const tok = tokens[i]!;
-        if (tok.startsWith("-")) {
-          if (FLAGS_WITH_VALUE.has(tok)) i += 1;
-          continue;
-        }
-        if (tok.includes("=")) continue;
-        targetName = tok;
-        break;
+      // Direct local executable script: ./deploy.sh, scripts/run.py, /tmp/check.sh
+      if (
+        (rawBin.startsWith("./") || rawBin.startsWith("../") || (rawBin.includes("/") && !SYSTEM_BIN_PREFIX.test(rawBin))) &&
+        (rawBin.startsWith("./") || SCRIPT_EXT.test(rawBin))
+      ) {
+        addFile(rawBin);
       }
-      const mkTarget = relocateManifest({ kind: "make-target", name: targetName });
-      if (mkTarget) add(mkTarget);
-      continue;
     }
-
-    if (bin === "just") {
-      const recipe = tokens.slice(1).find((tok) => !tok.startsWith("-") && !tok.includes("=")) ?? null;
-      const recipeTarget = relocateManifest({ kind: "just-recipe", name: recipe });
-      if (recipeTarget) add(recipeTarget);
-      continue;
-    }
-
-    // Direct local executable script: ./deploy.sh, scripts/run.py, /tmp/check.sh
-    if (
-      (rawBin.startsWith("./") || rawBin.startsWith("../") || (rawBin.includes("/") && !SYSTEM_BIN_PREFIX.test(rawBin))) &&
-      (rawBin.startsWith("./") || SCRIPT_EXT.test(rawBin))
-    ) {
-      addFile(rawBin);
-    }
-  }
-  return { targets, dropped, unresolvedRelative };
+  };
+  visit(analysis);
+  return { targets, dropped, unresolvedRelative, ...(unsupportedShell ? { unsupportedShell: true as const } : {}) };
 }
 
 /** The inspect targets of a command, at most INSPECT_LIMITS.maxPreFetchFiles of them. */

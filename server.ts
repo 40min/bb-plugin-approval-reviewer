@@ -1362,8 +1362,8 @@ export default async function plugin(bb: BbPluginApi) {
     signal: AbortSignal,
   ): Promise<{ files: InspectedFile[]; incomplete: boolean }> {
     if (!request.command) return { files: [], incomplete: false };
-    const { targets, dropped, unresolvedRelative } = extractCommandTargetsDetailed(request.command, request.cwd);
-    if (targets.length === 0 && !dropped && !unresolvedRelative) return { files: [], incomplete: false };
+    const { targets, dropped, unresolvedRelative, unsupportedShell } = extractCommandTargetsDetailed(request.command, request.cwd);
+    if (targets.length === 0 && !dropped && !unresolvedRelative && !unsupportedShell) return { files: [], incomplete: false };
     if (!env.rootPath) return { files: [], incomplete: true };
     const startedAt = Date.now();
     const files: InspectedFile[] = [];
@@ -1372,7 +1372,7 @@ export default async function plugin(bb: BbPluginApi) {
     let totalChars = 0;
     // Dropped targets (over the read bound) and relative targets whose
     // directory a preceding `cd` obscured make the inspection incomplete.
-    let incomplete = dropped || unresolvedRelative;
+    let incomplete = dropped || unresolvedRelative || Boolean(unsupportedShell);
 
     const addFile = (file: InspectedFile) => {
       if (seenLabels.has(file.label)) {
@@ -1434,7 +1434,7 @@ export default async function plugin(bb: BbPluginApi) {
           // Keep the existing single nested-script bound; dropped or relative
           // targets an obscured `cd` leaves unresolved make this request
           // incomplete rather than adding recursive reads.
-          incomplete ||= nested.targets.length > 1 || nested.dropped || nested.unresolvedRelative;
+          incomplete ||= nested.targets.length > 1 || nested.dropped || nested.unresolvedRelative || Boolean(nested.unsupportedShell);
           for (const nestedTarget of nested.targets) {
             if (nestedTarget.kind === "file") {
               if (!await tryReadFile(nestedTarget.path, `from script "${target.name}"`, target.directory)) incomplete = true;
@@ -1459,7 +1459,7 @@ export default async function plugin(bb: BbPluginApi) {
           // A recipe cut at the line bound or running other commands is not fully inspected.
           const recipeRuns = extractCommandTargetsDetailed(recipe, target.directory);
           incomplete ||= recipe.includes(RECIPE_TRUNCATED_MARK)
-            || recipeRuns.targets.length > 0 || recipeRuns.dropped || recipeRuns.unresolvedRelative;
+            || recipeRuns.targets.length > 0 || recipeRuns.dropped || recipeRuns.unresolvedRelative || Boolean(recipeRuns.unsupportedShell);
         }
         else incomplete = true;
       } else if (target.kind === "just-recipe") {
@@ -1469,7 +1469,7 @@ export default async function plugin(bb: BbPluginApi) {
           addFile({ label: jf!.label, note: target.name ? `recipe "${target.name}"` : "default recipe", content: recipe });
           const recipeRuns = extractCommandTargetsDetailed(recipe, target.directory);
           incomplete ||= recipe.includes(RECIPE_TRUNCATED_MARK)
-            || recipeRuns.targets.length > 0 || recipeRuns.dropped || recipeRuns.unresolvedRelative;
+            || recipeRuns.targets.length > 0 || recipeRuns.dropped || recipeRuns.unresolvedRelative || Boolean(recipeRuns.unsupportedShell);
         }
         else incomplete = true;
       }
@@ -2390,7 +2390,7 @@ export default async function plugin(bb: BbPluginApi) {
     // also mean the command runs scripts whose content was not inspected.
     const extraction = request.command ? extractCommandTargetsDetailed(request.command, request.cwd) : null;
     const hasScriptTargets = Boolean(
-      extraction && (extraction.targets.length > 0 || extraction.dropped || extraction.unresolvedRelative),
+      extraction && (extraction.targets.length > 0 || extraction.dropped || extraction.unresolvedRelative || extraction.unsupportedShell),
     );
     const inspection = inspectMode === "off"
       ? { files: [], incomplete: hasScriptTargets }

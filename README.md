@@ -19,6 +19,15 @@ reviewer settles it the way Claude Code and Codex Auto do:
    a path, `VAR=value` or a wrapper such as `env`, `nohup` or `sudo`. Commands
    that hide execution (`$(...)`, backticks, `eval`) or write a file (`>`, `--output`)
    need an exact rule (`2>&1` and `>/dev/null` are fine).
+
+   Literal `sh`, `bash`, `zsh` and `dash` bodies (`-c`, `-lc` or `-cl`,
+   including standard absolute shell paths) use the same parsing for rules and
+   script inspection. For `/bin/bash -lc 'git status --short'`,
+   `command(git status)` covers the inner command. A rule-based allow must cover
+   every inner command; deny and deny-unless-I-ask rules also see nested bodies.
+   Dynamic bodies, extra arguments/options and unsupported syntax stay with you
+   unless an exact always-allow rule names the original command; deny rules
+   still take precedence.
 2. **Model.** A second model judges the request against your latest message:
    routine reversible work is allowed, destructive or unrequested work is
    denied, unclear work is left to you. Pick the model in the plugin's
@@ -64,8 +73,10 @@ reviewer settles it the way Claude Code and Codex Auto do:
    these command forms only. Relative targets — and the package scripts, make
    targets, just recipes and python modules they name — are resolved against a
    plain `cd <directory> &&` earlier in the same command, so the script is read
-   where it will actually run; when that location cannot be established
-   (including `cd -`), the request is left to you. So is a command whose scripts
+   where it will actually run. A child shell inherits that directory, but its
+   own `cd` affects only its body, not following parent-shell targets. When
+   that location cannot be established (including `cd -`), the request is left
+   to you. So is a command whose scripts
    cannot all be read completely
    (a fourth script, a missing or blocked file, a make or just recipe cut at
    the 40-line bound, materially hidden content). The plugin also allows the
@@ -109,8 +120,13 @@ thread, who settled it and why, with the reviewer's stages and timings):
 
 - a row under the header while the reviewer checks a request, and the reason
   when it leaves the waiting approval card to you;
-- a **Reviewer** segment above the composer with who reviews, every decision
-  and its reason, and a per-thread Default / On / Off switch.
+- a **Reviewer on** / **Reviewer off** segment above the composer. Click it
+  for decisions, reasons and the per-thread **Default / On / Off** switch.
+  A pending approval replaces the composer, hiding this switch until the
+  composer returns.
+
+Choose the global reviewer model in the plugin settings under **Who reviews**.
+This selection is separate from the thread's model and its Reviewer **On** switch.
 
 To store the pre-screen key without pasting it, put it in a dotenv file on the
 BB server and run `bb approval-reviewer set-decision-key /abs/path/.env

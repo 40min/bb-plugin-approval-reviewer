@@ -16,9 +16,39 @@ export interface CredentialReduction {
   material: boolean;
 }
 
+/**
+ * Authorization-style credentials: the whole header value is one credential
+ * unit, whatever scheme word precedes it. The value runs to the closing quote
+ * or the next shell separator (`;`, `|`, `&`, `<`, `>`, backtick, a quote, a
+ * new line). Bearer/Basic tokens were already masked above and keep their
+ * scheme word visible, as before. Static header values mask without material
+ * loss; interpolation inside the value flags it.
+ */
+const AUTHORIZATION_VALUE =
+  /\b((?:proxy-)?authorization\s*[:=]\s*)(?:"((?:\\[\s\S]|[^"\\\r\n])*)"|'([^'\r\n]*)'|([^\r\n;|&<>"'`\\]+))([.!?]*)/gi;
+
 /** Redact the complete input BEFORE any caller clips it. No input is mutated. */
 export function reduceCredentials(input: string): CredentialReduction {
   let material = false;
+  const maskAuthorizationValue = (
+    whole: string,
+    prefix: string,
+    doubleQuoted: string | undefined,
+    singleQuoted: string | undefined,
+    unquoted: string | undefined,
+    punctuation: string,
+  ): string => {
+    const quoted = doubleQuoted !== undefined || singleQuoted !== undefined;
+    const quote = doubleQuoted !== undefined ? '"' : "'";
+    const raw = quoted ? (doubleQuoted ?? singleQuoted ?? "") : unquoted ?? "";
+    // Keep sentence punctuation outside an unquoted header mask so excerpt
+    // selection cannot merge the following sentence into it.
+    const punct = quoted ? punctuation : /[.!?]+$/.exec(raw)?.[0] ?? punctuation;
+    const literal = quoted ? raw : raw.slice(0, raw.length - punct.length) || raw;
+    if (literal === REDACTED) return whole;
+    if (/[$`]/.test(literal)) material = true;
+    return quoted ? `${prefix}${quote}${REDACTED}${quote}${punct}` : `${prefix}${REDACTED}${punct}`;
+  };
   let text = input.replace(/-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----[\s\S]*?(?:-----END (?:[A-Z0-9]+ )*PRIVATE KEY-----|$)/g, () => {
     material = true;
     return REDACTED;
@@ -33,8 +63,9 @@ export function reduceCredentials(input: string): CredentialReduction {
     if (/[$`\\]/.test(userinfo)) material = true;
     return `${scheme}${REDACTED}@`;
   });
+  text = text.replace(AUTHORIZATION_VALUE, maskAuthorizationValue);
   const maskAssignment = (whole: string, prefix: string, _name: string, value: string) => {
-    if (value === REDACTED || value === `"${REDACTED}"` || value === `'${REDACTED}'`) return whole;
+    if (value.startsWith(REDACTED) || value === `"${REDACTED}"` || value === `'${REDACTED}'`) return whole;
     const quote = value.startsWith('\\"') || value.startsWith("\\'") ? value.slice(0, 2)
       : value[0] === '"' || value[0] === "'" ? value[0] : "";
     // Keep prose boundaries outside an unquoted credential mask so sentence

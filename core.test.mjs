@@ -609,6 +609,45 @@ test("inspect protocol: prompt includes pre-fetched scripts, parseReviewerReply 
   assert.match(cut.content, /truncated, 5000 chars total/);
 });
 
+test("node preload flags (--require, -r, --import, --loader; space and =value) name the preload file as an inspect target", async () => {
+  const { extractCommandTargets } = await import("./core.ts");
+  const lines = [
+    'node --require /tmp/unread.cjs -e "0"',
+    'node -r /tmp/unread.cjs -e "0"',
+    'node --require=/tmp/unread.cjs -e "0"',
+    'node -r=/tmp/unread.cjs -e "0"',
+    'node --import /tmp/unread.cjs -e "0"',
+    'node --import=/tmp/unread.cjs -e "0"',
+    'node --loader /tmp/unread.cjs -e "0"',
+    'node --loader=/tmp/unread.cjs -e "0"',
+  ];
+  for (const line of lines) {
+    assert.ok(
+      extractCommandTargets(line).some((target) => target.kind === "file" && target.path === "/tmp/unread.cjs"),
+      `the preload file is missing from the inspect targets: ${line}`,
+    );
+  }
+});
+
+test("a make or just recipe cut for length keeps or marks the script line beyond the cut", async () => {
+  const { extractJustRecipe, extractMakefileTarget } = await import("./core.ts");
+  const filler = (indent) => Array.from({ length: 45 }, (_, i) => `${indent}echo harmless step ${i}`).join("\n");
+  const makefile = `build:\n${filler("\t")}\n\tbash /tmp/unread.sh\n`;
+  const recipe = extractMakefileTarget(makefile, "build");
+  assert.ok(recipe !== null);
+  assert.ok(
+    recipe.includes("/tmp/unread.sh") || /truncat/i.test(recipe),
+    "a 45-line make recipe must keep or mark the unread script line instead of cutting it silently",
+  );
+  const justfile = `deploy:\n${filler("  ")}\n  bash /tmp/unread.sh\n`;
+  const justRecipe = extractJustRecipe(justfile, "deploy");
+  assert.ok(justRecipe !== null);
+  assert.ok(
+    justRecipe.includes("/tmp/unread.sh") || /truncat/i.test(justRecipe),
+    "a 45-line justfile recipe must keep or mark the unread script line instead of cutting it silently",
+  );
+});
+
 test("turn-scoped file_change cache: caches same file and project/worktree root within a turn, blocks secrets and resets on deny or new turn", async () => {
   const { findFileChangeTurnCache, inferFileChangeRoot, isSensitiveWritePath } = await import("./core.ts");
 

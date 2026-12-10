@@ -25,6 +25,7 @@ import {
   cooldownKey,
   DECISION_PRESETS,
   extractCommandTargets,
+  extractCommandTargetsDetailed,
   extractJustRecipe,
   extractMakefileTarget,
   extractPackageScript,
@@ -37,6 +38,7 @@ import {
   pythonModuleCandidates,
   readNeedsHuman,
   resolveInspectPath,
+  RECIPE_TRUNCATED_MARK,
   reviewerTargetKey,
   shouldKeepInterruptedWarm,
   truncateInspectedContent,
@@ -1360,15 +1362,17 @@ export default async function plugin(bb: BbPluginApi) {
     signal: AbortSignal,
   ): Promise<{ files: InspectedFile[]; incomplete: boolean }> {
     if (!request.command) return { files: [], incomplete: false };
-    const targets = extractCommandTargets(request.command);
-    if (targets.length === 0) return { files: [], incomplete: false };
+    const { targets, dropped, unresolvedRelative } = extractCommandTargetsDetailed(request.command, request.cwd);
+    if (targets.length === 0 && !dropped && !unresolvedRelative) return { files: [], incomplete: false };
     if (!env.rootPath) return { files: [], incomplete: true };
     const startedAt = Date.now();
     const files: InspectedFile[] = [];
     const seenLabels = new Set<string>();
     const skipped: string[] = [];
     let totalChars = 0;
-    let incomplete = false;
+    // Dropped targets (over the read bound) and relative targets whose
+    // directory a preceding `cd` obscured make the inspection incomplete.
+    let incomplete = dropped || unresolvedRelative;
 
     const addFile = (file: InspectedFile) => {
       if (seenLabels.has(file.label)) {
@@ -1449,7 +1453,8 @@ export default async function plugin(bb: BbPluginApi) {
         const recipe = mk ? extractMakefileTarget(mk.content, target.name) : null;
         if (recipe) {
           addFile({ label: mk!.label, note: target.name ? `target "${target.name}"` : "default target", content: recipe });
-          incomplete ||= extractCommandTargets(recipe).length > 0;
+          // A recipe cut at the line bound or running other commands is not fully inspected.
+          incomplete ||= recipe.includes(RECIPE_TRUNCATED_MARK) || extractCommandTargets(recipe).length > 0;
         }
         else incomplete = true;
       } else if (target.kind === "just-recipe") {
@@ -1457,7 +1462,7 @@ export default async function plugin(bb: BbPluginApi) {
         const recipe = jf ? extractJustRecipe(jf.content, target.name) : null;
         if (recipe) {
           addFile({ label: jf!.label, note: target.name ? `recipe "${target.name}"` : "default recipe", content: recipe });
-          incomplete ||= extractCommandTargets(recipe).length > 0;
+          incomplete ||= recipe.includes(RECIPE_TRUNCATED_MARK) || extractCommandTargets(recipe).length > 0;
         }
         else incomplete = true;
       }
@@ -2419,7 +2424,11 @@ export default async function plugin(bb: BbPluginApi) {
         };
       }
     }
-    if (!guarded) {
+    if (!guarded && user.cancelled) {
+      // The user's newest relevant message withdrew an earlier allowance; a
+      // confident safe pre-screen answer must not allow it either.
+      trace.steps.push({ stage: "pre-screen", result: "skipped-cancelled", detail: { reason: "a later cancellation withdrew the earlier allowance" } });
+    } else if (!guarded) {
       if (hasScriptTargets && preScreenPolicy === "skip" && config.preScreen.service !== "off") {
         trace.steps.push({ stage: "pre-screen", result: "skipped-script", detail: { reason: "local script routed to reviewer" } });
       } else {

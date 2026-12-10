@@ -10,18 +10,37 @@ not isolate Codex or defend the BB management API against a malicious worker.
 - Mask recognizable credentials before reviewer/pre-screen transmission and before
   writing plugin traces or review history. Cover common assignments, authorization
   headers, URL credentials, and recognizable token/key forms without claiming all
-  private information can be detected. Sanitize before clipping, including scripts.
+  private information can be detected. The whole value of an `Authorization:`
+  header is masked as one unit, whatever scheme word follows it, quoted or not;
+  `Bearer` and `Basic` keep masking their token as before. Masking is best-effort
+  pattern matching, not a detector for all private data. Sanitize before clipping,
+  including scripts.
 - Replace unconditional full first/latest user messages with bounded relevant
   action/permission excerpts, retaining chronological grants and later refusals.
   Omit thread titles and unnecessary free-form context. Missing material facts mean
   ask, never inferred permission. An always-allow rule is the user's own standing
   decision: a matching request is allowed without these checks, and only always-deny
   and deny-unless-I-ask rules take precedence. Preserve useful action semantics.
+- On paths not settled by rules, a later short cancellation or withdrawal ("Stop.",
+  "Cancel that.", «Стоп.», «Отмена.», "I revoke my permission." / «Отзываю
+  разрешение.») makes an earlier allowance unusable: no same-request or file-change
+  cache replay and no pre-screen allow. The request goes to the reviewer model,
+  which receives the cancellation, or stays with the user when no model answers.
+  A newer action-specific message resumes normal assessment; an action-specific
+  stop ("Stop the test server") cancels nothing else.
 - Keep bounded inspection of scripts referenced by the command, including concrete
   /tmp bundle scripts. Do not grant the reviewer arbitrary /tmp reads or recursively
-  inspect neighboring files. Preserve sensitive-file/binary checks. Missing,
-  blocked, truncated or redacted material script information must not auto-allow
-  through the model, the pre-screen or a same-request shortcut.
+  inspect neighboring files. Preserve sensitive-file/binary checks. The inspection
+  covers the command forms listed here and nothing more: direct scripts,
+  `python`/`python -m`, node and other script runners including executable preload
+  files (`--require`, `-r`, `--import`, `--loader`, space and `=value` forms),
+  package scripts, `make` targets and `just` recipes. At most 3 scripts are read;
+  a fourth target is reported and asks. Relative targets are resolved against a
+  plain `cd <directory> &&` earlier in the same command; when that effective
+  location cannot be established, the inspection is incomplete and asks. A make or
+  just recipe cut at the 40-line bound is marked, not silently cut, and counts as
+  incomplete. Missing, blocked, truncated or redacted material script information
+  must not auto-allow through the model, the pre-screen or a same-request shortcut.
 - Keep current provider integration, rules, and permission transport. Do not add
   providers, infrastructure, dependencies, isolation or management-API controls.
 
@@ -35,15 +54,16 @@ not isolate Codex or defend the BB management API against a malicious worker.
 3. Add independently authored synthetic regressions for credential handling,
    unrelated-message omission, grants/refusals, unchanged original requests,
    command-referenced temporary scripts, insufficient data and trace serialization.
-4. Run npm test and relevant available type/build checks without installing new
+4. Run `npm test` and `./node_modules/.bin/tsc --noEmit` without installing new
    dependencies. Review the complete diff independently, then reconcile this doc
    and README with actual behavior and limitations.
 
 The key failure scenarios are losing a later refusal during context selection,
-leaking a credential through a secondary sink (reason/error/inspect/pre-screen),
-and allowing an opaque bundle script. Verification must cover those outcomes.
-Regex masking has false negatives. A file can change between review and execution.
-Normal provider context/tools and BB/native histories remain outside this change.
+replaying an earlier allowance after the user cancelled it, leaking a credential
+through a secondary sink (reason/error/inspect/pre-screen), and allowing an
+opaque bundle script. Verification must cover those outcomes. Regex masking has
+false negatives. A file can change between review and execution. Normal provider
+context/tools and BB/native histories remain outside this change.
 
 No production plugin installation, native-profile changes, service changes,
 commit, push or PR are authorized by this implementation plan. A live synthetic

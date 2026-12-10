@@ -37,17 +37,37 @@ reviewer settles it the way Claude Code and Codex Auto do:
     refuse permission ("you may push to main", "never touch prod"), in English
     and Russian, at most 2,000 characters. Your latest and first messages are
     not sent in full, and thread titles and unrelated sentences are left out.
-    Credential values (tokens, keys, passwords, `Authorization: Bearer` and
-    `Basic`, URL userinfo) are masked before the reviewer, the pre-screen, the
-    review history or the log see them. When the relevant intent or a
-    referenced script is missing, truncated, blocked or partly hidden by
-    masking, the plugin asks you instead of guessing. A request that matches one of
+    When your newest relevant message is a short cancellation or withdrawal
+    ("Stop.", "Cancel that.", «Стоп.», «Отмена.», "I revoke my permission." /
+    «Отзываю разрешение.»), an earlier allowance may not be replayed: no
+    same-request or file-change cache shortcut and no pre-screen allow — the
+    request goes to the reviewer model, which sees the cancellation, or stays
+    with you when the model reviewer is off. A newer action-specific message
+    ("Push to main now.") resumes normal assessment, an action-specific stop
+    ("Stop the test server") cancels nothing else, and an always-allow rule
+    still allows its request immediately.
+    Credential values are masked before the reviewer, the pre-screen, the
+    review history or the log see them: assignments (`TOKEN=…`, `--api-key …`),
+    the whole value of an `Authorization:` header whatever scheme word follows
+    it (quoted or not; `Bearer` and `Basic` mask their token as before), URL
+    userinfo, known token formats and private-key blocks. Masking is best-effort
+    pattern matching, not a detector for all private data. When the relevant
+    intent or a referenced script is missing, truncated, blocked or partly
+    hidden by masking, the plugin asks you instead of guessing. A request that matches one of
     your always-allow rules is still allowed immediately. Agent text and command
     output are left out, so they cannot talk the reviewer into anything. When a
    command invokes a local script (`python`, `node`, `bash`, `./script.sh`,
-   `python -m pkg.mod`, `npm run`, `make`, `just`), the plugin automatically
+   `python -m pkg.mod`, `npm run`, `make`, `just`, and node preload files
+   `--require`/`-r`/`--import`/`--loader`), the plugin automatically
    pre-fetches its source (strictly filtered — no `.env`, keys, secrets or
-   binaries) as untrusted data, and allows the reviewer at most one controlled
+   binaries) as untrusted data — at most 3 scripts, and the inspection covers
+   these command forms only. Relative targets are resolved against a plain
+   `cd <directory> &&` earlier in the same command, so the script is read where
+   it will actually run; when that location cannot be established, the request
+   is left to you. So is a command whose scripts cannot all be read completely
+   (a fourth script, a missing or blocked file, a make or just recipe cut at
+   the 40-line bound, materially hidden content). The plugin also allows the
+   reviewer at most one controlled
    `inspect` round to read up to 3 imported workspace files without giving the
    model direct shell or filesystem tools. It also
    sees up to five earlier decisions in the thread on the same program or tool.
@@ -138,6 +158,7 @@ re-enter changed values here (the pre-screen key is kept).
 ```sh
 npm install
 npm test
+./node_modules/.bin/tsc --noEmit
 bb plugin build .
 bb plugin install . --yes
 ```

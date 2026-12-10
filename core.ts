@@ -531,6 +531,23 @@ const PERMISSION_CUE = new RegExp(
 );
 
 /**
+ * A short cancellation or withdrawal of an earlier allowance, as a whole
+ * sentence, in English and Russian. An action-specific stop ("Stop the test
+ * server") does not match: it names its own object, not the review's action.
+ */
+const GENERIC_CANCELLATION = new RegExp(
+  "^(?:" + [
+    "(?:please\\s+)?(?:stop|cancel|abort)(?:\\s+(?:that|this|it|everything|all(?:\\s+(?:work|actions|of\\s+it))?))?",
+    "(?:i\\s+)?(?:revoke|withdraw|rescind)\\s+(?:my\\s+|the\\s+)?(?:permission|approval|authorization|consent)",
+    "(?:hold\\s+(?:on|off)|pause)(?:\\s+(?:everything|all|this|that))?",
+    "стоп|отмена|отмени(?:\\s+(?:это|всё|все))?|останови(?:тесь|сь)?",
+    "(?:я\\s+)?отзываю\\s+(?:сво[ёе]\\s+|мо[ёе]\\s+)?(?:разрешение|согласие|одобрение)",
+    "подожди(?:\\s+(?:меня|всё|все))?",
+  ].join("|") + ")[.!?;]*$",
+  "iu",
+);
+
+/**
  * How people talk about common actions, in English and Russian. Values are
  * lowercase stems matched as substrings, so "запушь", "пушить" and "pushed"
  * all find "push". Keys are program names or subcommands from the request.
@@ -635,6 +652,8 @@ export interface UserContext {
   incomplete?: boolean;
   /** Permission language needs interpretation before a positive shortcut. */
   requiresReview?: boolean;
+  /** The newest relevant sentence cancelled or withdrew an earlier allowance. */
+  cancelled?: boolean;
 }
 
 /**
@@ -650,6 +669,24 @@ export function selectUserContext(messagesNewestFirst: readonly string[], reques
   if (request.command && extractCommandTargets(request.command).length) keywords.push("script", "скрипт");
   const routineDevelopment = request.kind === "file_change" ||
     /^(?:git\s+(?:status|diff|log)\b|(?:npm|pnpm|yarn)\s+(?:test|run\s+(?:test|build|lint|check))\b)/.test(request.command?.trim() ?? "");
+  const ACTION_SENTENCE = /\b(implement|fix|develop|refactor|edit|test|build)\b|реализ|исправ|разработ|поправ|тест|собер/i;
+  const isAction = (sentence: string) => {
+    const lower = sentence.toLowerCase();
+    return keywords.some((keyword) => lower.includes(keyword)) || (routineDevelopment && ACTION_SENTENCE.test(sentence));
+  };
+  // Messages arrive newest first. The newest sentence that speaks about the
+  // action or its permission decides whether an earlier allowance may still
+  // be replayed: a short cancellation there stops every positive shortcut
+  // below, while a newer action-specific message supersedes it.
+  let cancelled = false;
+  scan: for (const message of messages) {
+    const sentences = reduceCredentials(message).text.split(/(?<=[.!?;])\s+|\n+/).map((sentence) => sentence.trim());
+    for (let index = sentences.length - 1; index >= 0; index -= 1) {
+      const sentence = sentences[index]!;
+      if (GENERIC_CANCELLATION.test(sentence)) { cancelled = true; break scan; }
+      if (isAction(sentence) || PERMISSION_CUE.test(sentence)) break scan;
+    }
+  }
   const earlier: UserContext["earlier"] = [];
   let used = 0;
   let sufficient = false;
@@ -660,11 +697,11 @@ export function selectUserContext(messagesNewestFirst: readonly string[], reques
     // span several lines/sentences and must not be split before masking.
     const reduced = reduceCredentials(message);
     for (const sentence of reduced.text.split(/(?<=[.!?;])\s+|\n+/)) {
-      const lower = sentence.toLowerCase();
-      const action = keywords.some((keyword) => lower.includes(keyword)) ||
-        (routineDevelopment && /\b(implement|fix|develop|refactor|edit|test|build)\b|реализ|исправ|разработ|поправ|тест|собер/i.test(sentence));
-      if (!action && !PERMISSION_CUE.test(sentence)) continue;
-      requiresReview ||= PERMISSION_CUE.test(sentence);
+      const action = isAction(sentence);
+      const cancellation = GENERIC_CANCELLATION.test(sentence);
+      const permission = PERMISSION_CUE.test(sentence);
+      if (!action && !cancellation && !permission) continue;
+      requiresReview ||= permission || cancellation;
       const text = clip(sentence, CONTEXT_LIMITS.snippet);
       if ((reduced.material && sentence.includes("[REDACTED]")) || text.length < sentence.trim().length) incomplete = true;
       if (used + text.length > CONTEXT_LIMITS.earlier) { incomplete = true; continue; }
@@ -673,7 +710,7 @@ export function selectUserContext(messagesNewestFirst: readonly string[], reques
       sufficient ||= action;
     }
   });
-  return { latest: null, first: null, earlier, sufficient, incomplete, requiresReview };
+  return { latest: null, first: null, earlier, sufficient, incomplete, requiresReview, cancelled };
 }
 
 export interface PastDecision {
@@ -1513,18 +1550,43 @@ function stripWrappers(tokens: string[]): string[] {
   return rest;
 }
 
+export interface CommandTargetExtraction {
+  targets: CommandInspectTarget[];
+  /** Distinct targets beyond INSPECT_LIMITS.maxPreFetchFiles were dropped. */
+  dropped: boolean;
+  /** A relative file target ran after a `cd` whose directory could not be established. */
+  unresolvedRelative: boolean;
+}
+
 /**
  * Deterministically extracts local scripts, Python modules, package.json scripts,
- * Makefile targets or just recipes invoked by a shell command.
+ * Makefile targets or just recipes invoked by a shell command, and reports when
+ * targets had to be dropped (over the read bound) or a relative target runs
+ * after a `cd` whose effective directory cannot be established.
  */
-export function extractCommandTargets(command: string): CommandInspectTarget[] {
+export function extractCommandTargetsDetailed(command: string, cwd?: string | null): CommandTargetExtraction {
   const targets: CommandInspectTarget[] = [];
   const seen = new Set<string>();
+  let dropped = false;
+  let unresolvedRelative = false;
   const add = (target: CommandInspectTarget) => {
     const key = JSON.stringify(target);
-    if (seen.has(key) || targets.length >= INSPECT_LIMITS.maxPreFetchFiles) return;
+    if (seen.has(key)) return;
+    if (targets.length >= INSPECT_LIMITS.maxPreFetchFiles) { dropped = true; return; }
     seen.add(key);
     targets.push(target);
+  };
+  // A plain `cd <directory> &&` relocates the relative targets after it: the
+  // reader must inspect them where they will actually run, not in the
+  // request's working directory. A relative target after a `cd` that cannot
+  // be established this way leaves the inspection incomplete.
+  let cdDirectory: string | null = null;
+  let cdUnresolved = false;
+  const addFile = (path: string) => {
+    if (path.startsWith("/")) { add({ kind: "file", path }); return; }
+    if (cdDirectory) { add({ kind: "file", path: normalizePosix(`${cdDirectory}/${path}`) }); return; }
+    if (cdUnresolved) { unresolvedRelative = true; return; }
+    add({ kind: "file", path });
   };
 
   for (const part of commandParts(command)) {
@@ -1532,6 +1594,20 @@ export function extractCommandTargets(command: string): CommandInspectTarget[] {
     if (tokens.length === 0) continue;
     const rawBin = tokens[0]!;
     const bin = rawBin.replace(/^.*\//, "").toLowerCase();
+
+    if (bin === "cd") {
+      if (tokens.length === 2 && !/[$`~\\-]/.test(tokens[1]!)) {
+        const directory = tokens[1]!;
+        cdDirectory = directory.startsWith("/")
+          ? normalizePosix(directory)
+          : cwd ? normalizePosix(`${normalizePosix(cwd)}/${directory}`) : null;
+        cdUnresolved = cdDirectory === null;
+      } else {
+        cdDirectory = null;
+        cdUnresolved = true;
+      }
+      continue;
+    }
 
     if (PYTHON_BIN.test(bin)) {
       for (let i = 1; i < tokens.length; i += 1) {
@@ -1549,7 +1625,7 @@ export function extractCommandTargets(command: string): CommandInspectTarget[] {
           if (FLAGS_WITH_VALUE.has(tok)) i += 1;
           continue;
         }
-        add({ kind: "file", path: tok });
+        addFile(tok);
         break;
       }
       continue;
@@ -1559,7 +1635,7 @@ export function extractCommandTargets(command: string): CommandInspectTarget[] {
       for (let i = 2; i < tokens.length; i += 1) {
         const tok = tokens[i]!;
         if (tok.startsWith("-")) continue;
-        if (!/^https?:\/\//i.test(tok)) add({ kind: "file", path: tok });
+        if (!/^https?:\/\//i.test(tok)) addFile(tok);
         break;
       }
       continue;
@@ -1568,18 +1644,28 @@ export function extractCommandTargets(command: string): CommandInspectTarget[] {
     if (SCRIPT_RUNNERS.has(bin)) {
       if (bin === "bun" && tokens[1] === "run" && tokens[2]) {
         const arg = tokens[2]!;
-        if (arg.includes("/") || SCRIPT_EXT.test(arg)) add({ kind: "file", path: arg });
+        if (arg.includes("/") || SCRIPT_EXT.test(arg)) addFile(arg);
         else add({ kind: "package-script", name: arg });
         continue;
       }
       for (let i = 1; i < tokens.length; i += 1) {
         const tok = tokens[i]!;
         if (INLINE_CODE_FLAGS.has(tok) || tok === "-") break;
+        // Executable preload files run with the program: they are inspect targets.
+        if (bin === "node") {
+          const preloadValue = /^(-r|--require|--import|--loader)=(.+)$/.exec(tok);
+          if (preloadValue) { addFile(preloadValue[2]!); continue; }
+          if (tok === "-r" || tok === "--require" || tok === "--import" || tok === "--loader") {
+            if (tokens[i + 1]) addFile(tokens[i + 1]!);
+            i += 1;
+            continue;
+          }
+        }
         if (tok.startsWith("-")) {
           if (FLAGS_WITH_VALUE.has(tok)) i += 1;
           continue;
         }
-        add({ kind: "file", path: tok });
+        addFile(tok);
         break;
       }
       continue;
@@ -1626,10 +1712,15 @@ export function extractCommandTargets(command: string): CommandInspectTarget[] {
       (rawBin.startsWith("./") || rawBin.startsWith("../") || (rawBin.includes("/") && !SYSTEM_BIN_PREFIX.test(rawBin))) &&
       (rawBin.startsWith("./") || SCRIPT_EXT.test(rawBin))
     ) {
-      add({ kind: "file", path: rawBin });
+      addFile(rawBin);
     }
   }
-  return targets;
+  return { targets, dropped, unresolvedRelative };
+}
+
+/** The inspect targets of a command, at most INSPECT_LIMITS.maxPreFetchFiles of them. */
+export function extractCommandTargets(command: string): CommandInspectTarget[] {
+  return extractCommandTargetsDetailed(command).targets;
 }
 
 /** Relative candidate paths for `python -m pkg.mod`. */
@@ -1652,6 +1743,24 @@ export function extractPackageScript(packageJsonText: string, scriptName: string
   }
 }
 
+/** Lines of one recipe block the extractor keeps; beyond it the recipe is marked, never silently cut. */
+const RECIPE_LINE_BOUND = 40;
+/** Marker appended to a recipe block that was cut at the bound. */
+export const RECIPE_TRUNCATED_MARK = "recipe truncated";
+
+function boundedRecipeBlock(header: string, lines: string[], start: number, continues: (line: string) => boolean): string {
+  const block = [header];
+  let index = start;
+  let truncated = false;
+  while (index < lines.length && continues(lines[index]!)) {
+    if (block.length >= RECIPE_LINE_BOUND) { truncated = true; break; }
+    block.push(lines[index]!);
+    index += 1;
+  }
+  const text = block.join("\n").trim();
+  return truncated ? `${text}\n… (${RECIPE_TRUNCATED_MARK}, remaining recipe lines not shown)` : text;
+}
+
 /** Extracts a named target (or the first target when name is null) from a Makefile. */
 export function extractMakefileTarget(makefileText: string, targetName: string | null): string | null {
   const lines = makefileText.split(/\r?\n/);
@@ -1661,13 +1770,8 @@ export function extractMakefileTarget(makefileText: string, targetName: string |
     const line = lines[i]!;
     if (line.startsWith(".") && !escaped) continue; // skip .PHONY etc.
     if (!headerRe.test(line)) continue;
-    const block = [line];
-    for (let j = i + 1; j < lines.length && block.length < 40; j += 1) {
-      const next = lines[j]!;
-      if (next.startsWith("\t") || next.trim() === "" || next.trimStart().startsWith("#")) block.push(next);
-      else break;
-    }
-    return block.join("\n").trim();
+    return boundedRecipeBlock(line, lines, i + 1, (next) =>
+      next.startsWith("\t") || next.trim() === "" || next.trimStart().startsWith("#"));
   }
   return null;
 }
@@ -1681,13 +1785,7 @@ export function extractJustRecipe(justfileText: string, recipeName: string | nul
     const line = lines[i]!;
     if (/^\s*#/.test(line) || /^(set|export|alias|import)\s/.test(line)) continue;
     if (!headerRe.test(line)) continue;
-    const block = [line];
-    for (let j = i + 1; j < lines.length && block.length < 40; j += 1) {
-      const next = lines[j]!;
-      if (/^[ \t]+/.test(next) || next.trim() === "") block.push(next);
-      else break;
-    }
-    return block.join("\n").trim();
+    return boundedRecipeBlock(line, lines, i + 1, (next) => /^[ \t]/.test(next) || next.trim() === "");
   }
   return null;
 }

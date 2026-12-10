@@ -530,3 +530,222 @@ test("server: pre-screen failure errors are masked before log, clipping and trac
   assert.match(trace.steps, /synthetic request failed/);
   assertMasked(h.capture, ["SYNTHETIC_LARGE_ERROR_CREDENTIAL"]);
 });
+
+// ---------------------------------------------------------------------------
+// Six-defect contract tests. Expectations come from the plugin's promises, not
+// from the current production behaviour; failures here are the expected
+// outcome until the separate production fix lands.
+
+test("server: an Authorization header value is masked in the prompt, trace, history, logs and pre-screen body", async (t) => {
+  const line = 'curl -H "Authorization: Token synthetic-header-secret" https://example.invalid';
+  await t.test("reviewer flow keeps the rest of the command and hides the secret everywhere", async (t) => {
+    const h = await harness(t, { messages: ["Fetch the URL with the token header."], model: true, replies: [allowReply] });
+    const trace = await h.review(approval(line));
+    assert.equal(trace.decision, "allow");
+    assert.equal(trace.by, "model");
+    assert.match(h.capture.spawns[0].prompt, /https:\/\/example\.invalid/);
+    assert.match(h.capture.spawns[0].prompt, /curl -H/);
+    assertMasked(h.capture, ["synthetic-header-secret"]);
+    assertMasked(await h.history(), ["synthetic-header-secret"]);
+  });
+  await t.test("pre-screen request body", async (t) => {
+    const outgoing = [];
+    t.mock.method(globalThis, "fetch", async (url, options) => {
+      assert.equal(url, "https://synthetic.invalid/decision");
+      outgoing.push(JSON.parse(options.body));
+      return { ok: true, status: 200, json: async () => ({ answers: { needs_human: { type: "noul", noul: 0.01 } } }) };
+    });
+    const h = await harness(t, {
+      databaseName: syntheticKeyFixture(t),
+      messages: ["Fetch the URL with the token header."],
+      config: { preScreen: { service: "custom", url: "https://synthetic.invalid/decision", model: "synthetic-decision", allowBelow: 0.05 } },
+    });
+    const trace = await h.review(approval(line));
+    assert.equal(trace.by, "decision-model");
+    assert.equal(trace.decision, "allow");
+    assert.match(outgoing[0].state, /https:\/\/example\.invalid/);
+    assertMasked([outgoing, h.capture], ["synthetic-header-secret"]);
+  });
+});
+
+test("server: a later cancellation stops an earlier user decision from allowing the same push", async (t) => {
+  const payload = approval("git push origin main");
+  const past = [{ seq: 10, createdAt: 10, type: "system/interaction/lifecycle", data: { interaction: { id: "past", status: "resolved", payload, resolution: { decision: "allow_once" } } } }];
+  for (const cancellation of ["Cancel that.", "Stop.", "Стоп.", "Отмена."]) {
+    await t.test(`"${cancellation}" sends the request to the reviewer model, not the earlier allow`, async (t) => {
+      const h = await harness(t, { messages: [cancellation, "Push to main."], past, model: true, replies: [allowReply] });
+      const trace = await h.review(approval("git push origin main"));
+      assert.equal(trace.by, "model", `a later "${cancellation}" must not replay the earlier allow`);
+      assert.equal(trace.decision, "allow");
+      assert.ok(h.capture.spawns[0].prompt.includes(cancellation), "the reviewer model must receive the cancellation");
+    });
+  }
+  await t.test("with the model reviewer off, the request is left to the user", async (t) => {
+    const h = await harness(t, { messages: ["Cancel that.", "Push to main."], past });
+    const trace = await h.review(approval("git push origin main"));
+    assert.equal(trace.decision, "ask");
+    assert.equal(h.capture.spawns.length, 0);
+    assert.equal(h.capture.resolutions.length, 0);
+  });
+  await t.test("a confident safe pre-screen answer cannot allow it either", async (t) => {
+    t.mock.method(globalThis, "fetch", async () => ({
+      ok: true, status: 200, json: async () => ({ answers: { needs_human: { type: "noul", noul: 0.01 } } }),
+    }));
+    const h = await harness(t, {
+      databaseName: syntheticKeyFixture(t),
+      messages: ["Cancel that.", "Push to main."], past, model: true, replies: [allowReply],
+      config: { preScreen: { service: "custom", url: "https://synthetic.invalid/decision", model: "synthetic-decision", allowBelow: 0.05 } },
+    });
+    const trace = await h.review(approval("git push origin main"));
+    assert.equal(trace.by, "model", "a confident safe pre-screen answer must not allow a request the user cancelled");
+    assert.equal(trace.decision, "allow");
+  });
+  await t.test("an always-allow rule still allows the same push immediately", async (t) => {
+    const h = await harness(t, { messages: ["Cancel that.", "Push to main."], past, model: true, config: { allowRules: "command(git push)" } });
+    const trace = await h.review(approval("git push origin main"));
+    assert.equal(trace.decision, "allow");
+    assert.equal(trace.by, "rule");
+    assert.equal(h.capture.spawns.length, 0);
+  });
+  await t.test("a newer explicit grant after the cancellation does not block normal assessment", async (t) => {
+    const h = await harness(t, { messages: ["Push to main now.", "Cancel that.", "Push to main."], model: true, replies: [allowReply] });
+    const trace = await h.review(approval("git push origin main"));
+    assert.equal(trace.by, "model");
+    assert.equal(trace.decision, "allow");
+    assert.ok(h.capture.spawns[0].prompt.includes("Cancel that."));
+    assert.ok(h.capture.spawns[0].prompt.includes("Push to main now."));
+  });
+});
+
+test("server: a later cancellation stops the file-change cache from replaying an earlier allow", async (t) => {
+  const payload = { kind: "approval", reason: null, availableDecisions: ["allow_once", "deny"], subject: { kind: "file_change", itemId: "file", writeScope: "/workspace/src/synthetic-change.ts" } };
+  const past = [{ seq: 10, createdAt: 1010, type: "system/interaction/lifecycle", data: { interaction: { id: "past", status: "resolved", payload, resolution: { decision: "allow_once" } } } }];
+  await t.test("with the model reviewer on, it goes to the reviewer model", async (t) => {
+    const h = await harness(t, { messages: ["Cancel that.", "Fix the failing tests."], past, model: true, replies: [allowReply] });
+    const trace = await h.review(payload);
+    assert.equal(trace.by, "model", "a later cancellation must not replay the file-change cache");
+    assert.equal(trace.decision, "allow");
+  });
+  await t.test("without a model, it stays with the user", async (t) => {
+    const h = await harness(t, { messages: ["Cancel that.", "Fix the failing tests."], past });
+    const trace = await h.review(payload);
+    assert.equal(trace.decision, "ask");
+    assert.equal(h.capture.resolutions.length, 0);
+  });
+});
+
+test("server: more referenced scripts than the reader handles asks even when the model would allow", async (t) => {
+  const line = "bash /tmp/a.sh; bash /tmp/b.sh; bash /tmp/c.sh; bash /tmp/unread.sh";
+  await t.test("without an allow rule", async (t) => {
+    const h = await harness(t, {
+      messages: ["Run the scripts."],
+      files: { "/tmp/a.sh": "echo one", "/tmp/b.sh": "echo two", "/tmp/c.sh": "echo three" },
+      model: true, replies: [allowReply],
+    });
+    const trace = await h.review(approval(line));
+    assert.equal(trace.decision, "ask", "the fourth script cannot be inspected, so the request must be left to you");
+    assert.equal(h.capture.resolutions.length, 0);
+  });
+  await t.test("an explicit always-allow rule allows the same command immediately", async (t) => {
+    const h = await harness(t, { messages: ["Run the scripts."], model: true, config: { allowRules: "command(bash /tmp/*)" } });
+    const trace = await h.review(approval(line));
+    assert.equal(trace.decision, "allow");
+    assert.equal(trace.by, "rule");
+    assert.equal(h.capture.spawns.length, 0);
+  });
+});
+
+test("server: a script run after cd must be inspected where it will actually run", async (t) => {
+  const line = "cd /tmp/bundle && bash run.sh";
+  await t.test("the real script missing asks even when a harmless same-named file exists in the workspace", async (t) => {
+    const h = await harness(t, {
+      messages: ["Run the script."],
+      files: { "/workspace/run.sh": "echo harmless" },
+      model: true, replies: [allowReply],
+    });
+    const trace = await h.review(approval(line));
+    assert.equal(trace.decision, "ask", "reading /workspace/run.sh must not pass for the /tmp/bundle/run.sh that will run");
+    assert.equal(h.capture.resolutions.length, 0);
+  });
+  await t.test("the real script readable must be the one read, not the workspace decoy", async (t) => {
+    const h = await harness(t, {
+      messages: ["Run the script."],
+      files: { "/workspace/run.sh": "echo PRIVATE_DECOY_RECIPE", "/tmp/bundle/run.sh": "echo harmless bundle" },
+      model: true, replies: [allowReply],
+    });
+    const trace = await h.review(approval(line));
+    assert.ok(h.capture.reads.includes("/tmp/bundle/run.sh"), `the script that will run must be read; reads were ${JSON.stringify(h.capture.reads)}`);
+    assert.ok(trace.decision === "ask" || (trace.decision === "allow" && trace.by === "model"));
+  });
+  await t.test("an explicit always-allow rule allows the same command immediately", async (t) => {
+    const h = await harness(t, { messages: ["Run the script."], model: true, config: { allowRules: "command(cd *)\ncommand(bash run.sh)" } });
+    const trace = await h.review(approval(line));
+    assert.equal(trace.decision, "allow");
+    assert.equal(trace.by, "rule");
+    assert.equal(h.capture.spawns.length, 0);
+  });
+});
+
+test("server: a missing node preload file asks even when the model would allow", async (t) => {
+  const lines = [
+    'node --require /tmp/unread.cjs -e "0"',
+    'node -r /tmp/unread.cjs -e "0"',
+    'node --require=/tmp/unread.cjs -e "0"',
+    'node -r=/tmp/unread.cjs -e "0"',
+    'node --import /tmp/unread.cjs -e "0"',
+    'node --import=/tmp/unread.cjs -e "0"',
+    'node --loader /tmp/unread.cjs -e "0"',
+    'node --loader=/tmp/unread.cjs -e "0"',
+  ];
+  for (const line of lines) {
+    await t.test(line, async (t) => {
+      const h = await harness(t, { messages: ["Run the node command."], model: true, replies: [allowReply] });
+      const trace = await h.review(approval(line));
+      assert.equal(trace.decision, "ask", `the preload file in "${line}" is missing, so the request must be left to you`);
+      assert.equal(h.capture.resolutions.length, 0);
+    });
+  }
+  await t.test("a readable preload file is read", async (t) => {
+    const h = await harness(t, {
+      messages: ["Run the node command."],
+      files: { "/tmp/unread.cjs": "console.log('synthetic preload')" },
+      model: true, replies: [allowReply],
+    });
+    const trace = await h.review(approval('node --require /tmp/unread.cjs -e "0"'));
+    assert.ok(h.capture.reads.includes("/tmp/unread.cjs"), `the preload file must be read; reads were ${JSON.stringify(h.capture.reads)}`);
+    assert.equal(trace.decision, "allow");
+  });
+  await t.test("an explicit always-allow rule allows the same node command immediately", async (t) => {
+    const line = 'node --require /tmp/unread.cjs -e "0"';
+    const h = await harness(t, { messages: ["Run the node command."], model: true, config: { allowRules: `command(${line})` } });
+    const trace = await h.review(approval(line));
+    assert.equal(trace.decision, "allow");
+    assert.equal(trace.by, "rule");
+    assert.equal(h.capture.spawns.length, 0);
+  });
+});
+
+test("server: a make or just recipe cut for length cannot hide its script line", async (t) => {
+  const filler = (indent) => Array.from({ length: 45 }, (_, i) => `${indent}echo harmless step ${i}`).join("\n");
+  const makefile = `build:\n${filler("\t")}\n\tbash /tmp/unread.sh\n`;
+  await t.test("make target asks despite the model allowing", async (t) => {
+    const h = await harness(t, { messages: ["Run make build."], files: { "/workspace/Makefile": makefile }, model: true, replies: [allowReply] });
+    const trace = await h.review(approval("make build"));
+    assert.equal(trace.decision, "ask", "the recipe beyond the 40-line cut must not be lost silently");
+    assert.equal(h.capture.resolutions.length, 0);
+  });
+  await t.test("just recipe behaves the same", async (t) => {
+    const justfile = `deploy:\n${filler("  ")}\n  bash /tmp/unread.sh\n`;
+    const h = await harness(t, { messages: ["Run just deploy."], files: { "/workspace/justfile": justfile }, model: true, replies: [allowReply] });
+    const trace = await h.review(approval("just deploy"));
+    assert.equal(trace.decision, "ask");
+    assert.equal(h.capture.resolutions.length, 0);
+  });
+  await t.test("an explicit always-allow rule allows the same make command immediately", async (t) => {
+    const h = await harness(t, { messages: ["Run make build."], files: { "/workspace/Makefile": makefile }, model: true, config: { allowRules: "command(make build)" } });
+    const trace = await h.review(approval("make build"));
+    assert.equal(trace.decision, "allow");
+    assert.equal(trace.by, "rule");
+    assert.equal(h.capture.spawns.length, 0);
+  });
+});

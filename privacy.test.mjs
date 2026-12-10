@@ -221,6 +221,21 @@ test("all prompt/pre-screen/inspect fields mask credentials, including echoed er
   assert.match(followUp, /Do not request more files/);
 });
 
+test("authorization header values are masked whole for any scheme word, in double and single quotes", () => {
+  const cases = [
+    ['curl -H "Authorization: Token synthetic-header-secret" https://example.invalid', "synthetic-header-secret"],
+    ["curl -H 'Authorization: Token synthetic-single-header-secret' https://example.invalid", "synthetic-single-header-secret"],
+  ];
+  for (const [input, secret] of cases) {
+    const result = reduceCredentials(input);
+    assert.equal(result.redacted, true, input);
+    excludes(result.text, [secret]);
+    assert.match(result.text, /https:\/\/example\.invalid/, `the rest of the command must stay: ${input}`);
+    assert.match(result.text, /curl/, input);
+    assert.equal(redactText(result.text), result.text, "sanitizing twice must stay safe and stable");
+  }
+});
+
 test("concrete command-referenced /tmp scripts remain inspectable; model-selected /tmp paths stay blocked", () => {
   const options = { cwd: "/workspace", rootPath: "/workspace" };
   assert.deepEqual(extractCommandTargets("bash /tmp/bb-synthetic-bundle.sh"), [{ kind: "file", path: "/tmp/bb-synthetic-bundle.sh" }]);

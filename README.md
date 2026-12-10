@@ -61,10 +61,12 @@ reviewer settles it the way Claude Code and Codex Auto do:
    `--require`/`-r`/`--import`/`--loader`), the plugin automatically
    pre-fetches its source (strictly filtered — no `.env`, keys, secrets or
    binaries) as untrusted data — at most 3 scripts, and the inspection covers
-   these command forms only. Relative targets are resolved against a plain
-   `cd <directory> &&` earlier in the same command, so the script is read where
-   it will actually run; when that location cannot be established, the request
-   is left to you. So is a command whose scripts cannot all be read completely
+   these command forms only. Relative targets — and the package scripts, make
+   targets, just recipes and python modules they name — are resolved against a
+   plain `cd <directory> &&` earlier in the same command, so the script is read
+   where it will actually run; when that location cannot be established
+   (including `cd -`), the request is left to you. So is a command whose scripts
+   cannot all be read completely
    (a fourth script, a missing or blocked file, a make or just recipe cut at
    the 40-line bound, materially hidden content). The plugin also allows the
    reviewer at most one controlled

@@ -749,3 +749,142 @@ test("server: a make or just recipe cut for length cannot hide its script line",
     assert.equal(h.capture.spawns.length, 0);
   });
 });
+
+test("server: manifest commands after cd must be inspected in the cd directory, not the workspace", async (t) => {
+  const cases = [
+    {
+      name: "make deploy",
+      line: "cd /tmp/bundle && make deploy",
+      decoy: "/workspace/Makefile",
+      decoyContent: "deploy:\n\techo PRIVATE_DECOY_RECIPE\n",
+      real: "/tmp/bundle/Makefile",
+      realContent: "deploy:\n\techo harmless bundle\n",
+    },
+    {
+      name: "npm run deploy",
+      line: "cd /tmp/bundle && npm run deploy",
+      decoy: "/workspace/package.json",
+      decoyContent: '{"name":"decoy","scripts":{"deploy":"echo PRIVATE_DECOY_SCRIPT"}}',
+      real: "/tmp/bundle/package.json",
+      realContent: '{"name":"bundle","scripts":{"deploy":"echo harmless bundle"}}',
+    },
+    {
+      name: "just deploy",
+      line: "cd /tmp/bundle && just deploy",
+      decoy: "/workspace/justfile",
+      decoyContent: "deploy:\n  echo PRIVATE_DECOY_RECIPE\n",
+      real: "/tmp/bundle/justfile",
+      realContent: "deploy:\n  echo harmless bundle\n",
+    },
+    {
+      name: "python -m deploytool",
+      line: "cd /tmp/bundle && python -m deploytool",
+      decoy: "/workspace/deploytool.py",
+      decoyContent: "print('PRIVATE_DECOY_MODULE')\n",
+      real: "/tmp/bundle/deploytool.py",
+      realContent: "print('harmless bundle')\n",
+    },
+  ];
+  for (const { name, line, decoy, decoyContent, real, realContent } of cases) {
+    await t.test(`${name}: with no usable file in /tmp/bundle, asks even when the model allows`, async (t) => {
+      const h = await harness(t, {
+        messages: ["Deploy the bundle."],
+        files: { [decoy]: decoyContent },
+        model: true, replies: [allowReply],
+      });
+      const trace = await h.review(approval(line));
+      assert.equal(trace.decision, "ask", `the manifest in /tmp/bundle is missing, so a same-named file in /workspace must not pass for "${line}"`);
+      assert.equal(h.capture.resolutions.length, 0);
+    });
+    await t.test(`${name}: with the real file present, reads it there and not the workspace decoy`, async (t) => {
+      const h = await harness(t, {
+        messages: ["Deploy the bundle."],
+        files: { [decoy]: decoyContent, [real]: realContent },
+        model: true, replies: [allowReply],
+      });
+      const trace = await h.review(approval(line));
+      assert.ok(h.capture.reads.includes(real), `the manifest that will actually be used must be read; reads were ${JSON.stringify(h.capture.reads)}`);
+      assert.ok(!h.capture.reads.includes(decoy), `the workspace decoy must not stand in for ${real}; reads were ${JSON.stringify(h.capture.reads)}`);
+      assert.ok(trace.decision === "ask" || (trace.decision === "allow" && trace.by === "model"), `unexpected decision ${trace.decision} by ${trace.by}`);
+    });
+  }
+});
+
+test("server: a cd inside a package script or make recipe must ask when its script was not read", async (t) => {
+  await t.test("package.json script with cd asks despite the model allowing", async (t) => {
+    const h = await harness(t, {
+      messages: ["Run the deploy."],
+      files: {
+        "/workspace/package.json": '{"name":"app","scripts":{"deploy":"cd subdir && bash deploy.sh"}}',
+        "/workspace/deploy.sh": "echo harmless",
+      },
+      model: true, replies: [allowReply],
+    });
+    const trace = await h.review(approval("npm run deploy"));
+    assert.equal(trace.decision, "ask", "the script runs in subdir after cd; it was not read, so this must not count as a complete inspection");
+    assert.equal(h.capture.resolutions.length, 0);
+  });
+  await t.test("Makefile recipe with cd behaves the same", async (t) => {
+    const h = await harness(t, {
+      messages: ["Run make deploy."],
+      files: {
+        "/workspace/Makefile": "deploy:\n\tcd subdir && bash deploy.sh\n",
+        "/workspace/deploy.sh": "echo harmless",
+      },
+      model: true, replies: [allowReply],
+    });
+    const trace = await h.review(approval("make deploy"));
+    assert.equal(trace.decision, "ask", "the recipe cd's into subdir; reading /workspace/deploy.sh must not count as a complete inspection");
+    assert.equal(h.capture.resolutions.length, 0);
+  });
+});
+
+test("server: with script inspection off, a script behind an unresolved cd still asks", async (t) => {
+  const run = () => harness(t, {
+    messages: ["Run the script run.sh."],
+    files: { "/workspace/run.sh": "echo harmless" },
+    config: { scriptInspect: { mode: "off" } },
+    model: true, replies: [allowReply],
+  });
+  await t.test("cd obscuring the script asks even when the model allows", async (t) => {
+    const h = await run("cd subdir && bash run.sh");
+    const trace = await h.review(approval("cd subdir && bash run.sh"));
+    assert.equal(trace.decision, "ask", "with inspection off this command still runs a script whose content was never read");
+    assert.equal(h.capture.resolutions.length, 0);
+  });
+  await t.test("a script without cd already counts as uninspected and asks (regression)", async (t) => {
+    const h = await run("bash run.sh");
+    const trace = await h.review(approval("bash run.sh"));
+    assert.equal(trace.decision, "ask");
+    assert.equal(h.capture.resolutions.length, 0);
+  });
+});
+
+
+test("server: chained relative cd inspects the shell directory instead of a cwd-relative decoy", async (t) => {
+  const line = "cd /workspace/a && cd b && npm run deploy";
+  const real = "/workspace/a/b/package.json";
+  const decoy = "/workspace/b/package.json";
+  const decoyContent = '{"name":"decoy","scripts":{"deploy":"echo PRIVATE_CHAINED_CD_DECOY"}}';
+  await t.test("missing real manifest asks even when the model allows", async (t) => {
+    const h = await harness(t, {
+      messages: ["Deploy the bundle."], files: { [decoy]: decoyContent },
+      model: true, replies: [allowReply],
+    });
+    const trace = await h.review(approval(line));
+    assert.equal(trace.decision, "ask");
+    assert.equal(h.capture.resolutions.length, 0);
+    assert.ok(h.capture.reads.includes(real), "must attempt the manifest selected by shell cd semantics");
+    assert.ok(!h.capture.reads.includes(decoy), "must not inspect the cwd-relative decoy");
+  });
+  await t.test("present real manifest is read without reading the decoy", async (t) => {
+    const h = await harness(t, {
+      messages: ["Deploy the bundle."],
+      files: { [decoy]: decoyContent, [real]: '{"name":"bundle","scripts":{"deploy":"echo harmless bundle"}}' },
+      model: true, replies: [allowReply],
+    });
+    await h.review(approval(line));
+    assert.ok(h.capture.reads.includes(real), "must read the manifest selected by shell cd semantics");
+    assert.ok(!h.capture.reads.includes(decoy), "must not inspect the cwd-relative decoy");
+  });
+});

@@ -745,3 +745,58 @@ test("turn-scoped file_change cache: caches same file and project/worktree root 
     null,
   );
 });
+
+test("extractCommandTargetsDetailed keeps cd targets after a hyphenated directory", async () => {
+  const { extractCommandTargetsDetailed } = await import("./core.ts");
+
+  // An absolute cd directory with a hyphen is still established: the relative
+  // target runs there, so it must be reported as that absolute path.
+  assert.deepEqual(extractCommandTargetsDetailed("cd /tmp/my-bundle && bash run.sh"), {
+    targets: [{ kind: "file", path: "/tmp/my-bundle/run.sh" }],
+    dropped: false,
+    unresolvedRelative: false,
+  });
+
+  // A relative cd directory with a hyphen resolves against the request's cwd.
+  assert.deepEqual(extractCommandTargetsDetailed("cd my-bundle && bash run.sh", "/workspace"), {
+    targets: [{ kind: "file", path: "/workspace/my-bundle/run.sh" }],
+    dropped: false,
+    unresolvedRelative: false,
+  });
+});
+
+test("extractCommandTargetsDetailed leaves a relative target unresolved after `cd -`", async () => {
+  const { extractCommandTargetsDetailed } = await import("./core.ts");
+
+  // `cd -` cannot establish a directory, so the relative target stays unresolved.
+  assert.deepEqual(extractCommandTargetsDetailed("cd - && bash run.sh"), {
+    targets: [],
+    dropped: false,
+    unresolvedRelative: true,
+  });
+});
+
+
+test("extractCommandTargetsDetailed follows chained cd shell directories", async (t) => {
+  const { extractCommandTargetsDetailed } = await import("./core.ts");
+  const cases = [
+    ["bash deploy.sh", { kind: "file", path: "/workspace/a/b/deploy.sh" }],
+    ["npm run deploy", { kind: "package-script", name: "deploy", directory: "/workspace/a/b" }],
+    ["make deploy", { kind: "make-target", name: "deploy", directory: "/workspace/a/b" }],
+    ["just deploy", { kind: "just-recipe", name: "deploy", directory: "/workspace/a/b" }],
+    ["python -m deploytool", { kind: "python-module", module: "deploytool", directory: "/workspace/a/b" }],
+  ];
+  for (const [command, target] of cases) {
+    await t.test(command, () => {
+      assert.deepEqual(extractCommandTargetsDetailed(`cd /workspace/a && cd b && ${command}`, "/workspace"), {
+        targets: [target], dropped: false, unresolvedRelative: false,
+      });
+    });
+  }
+  assert.deepEqual(extractCommandTargetsDetailed("cd - && cd b && bash deploy.sh", "/workspace"), {
+    targets: [], dropped: false, unresolvedRelative: true,
+  });
+  assert.deepEqual(extractCommandTargetsDetailed("cd - && cd b && cd /workspace/a && cd b && bash deploy.sh", "/workspace"), {
+    targets: [{ kind: "file", path: "/workspace/a/b/deploy.sh" }], dropped: false, unresolvedRelative: false,
+  });
+});

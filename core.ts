@@ -1474,10 +1474,15 @@ export function resolveInspectPath(
 
 export type CommandInspectTarget =
   | { kind: "file"; path: string }
-  | { kind: "python-module"; module: string }
-  | { kind: "package-script"; name: string }
-  | { kind: "make-target"; name: string | null }
-  | { kind: "just-recipe"; name: string | null };
+  | { kind: "python-module"; module: string; directory?: string }
+  | { kind: "package-script"; name: string; directory?: string }
+  | { kind: "make-target"; name: string | null; directory?: string }
+  | { kind: "just-recipe"; name: string | null; directory?: string };
+
+// `directory` on the non-file kinds is the absolute directory an earlier plain
+// `cd <directory> &&` established: the manifest or module the target names must
+// be looked for there, not in the request's working directory.
+type ManifestInspectTarget = Exclude<CommandInspectTarget, { kind: "file" }>;
 
 /** Splits a simple shell command into tokens while stripping matching quotes. */
 function tokenizeSimpleCommand(part: string): string[] {
@@ -1588,6 +1593,15 @@ export function extractCommandTargetsDetailed(command: string, cwd?: string | nu
     if (cdUnresolved) { unresolvedRelative = true; return; }
     add({ kind: "file", path });
   };
+  // Manifest- and module-based targets do not name their file directly: when a
+  // `cd` relocated the command, the reader must know which directory holds the
+  // manifest or module they refer to. An unestablishable `cd` leaves the
+  // inspection incomplete, same as for file targets.
+  const relocateManifest = (target: ManifestInspectTarget): ManifestInspectTarget | null => {
+    if (cdDirectory) return { ...target, directory: cdDirectory };
+    if (cdUnresolved) { unresolvedRelative = true; return null; }
+    return target;
+  };
 
   for (const part of commandParts(command)) {
     const tokens = stripWrappers(tokenizeSimpleCommand(part));
@@ -1596,11 +1610,14 @@ export function extractCommandTargetsDetailed(command: string, cwd?: string | nu
     const bin = rawBin.replace(/^.*\//, "").toLowerCase();
 
     if (bin === "cd") {
-      if (tokens.length === 2 && !/[$`~\\-]/.test(tokens[1]!)) {
+      // `cd -` (previous directory) cannot be established; the other unsafe
+      // forms are expansions and escapes. A plain path with hyphens is fine.
+      if (tokens.length === 2 && tokens[1] !== "-" && !/[$`~\\]/.test(tokens[1]!)) {
         const directory = tokens[1]!;
+        const base: string | null | undefined = cdDirectory ?? (cdUnresolved ? null : cwd);
         cdDirectory = directory.startsWith("/")
           ? normalizePosix(directory)
-          : cwd ? normalizePosix(`${normalizePosix(cwd)}/${directory}`) : null;
+          : base ? normalizePosix(`${normalizePosix(base)}/${directory}`) : null;
         cdUnresolved = cdDirectory === null;
       } else {
         cdDirectory = null;
@@ -1613,11 +1630,13 @@ export function extractCommandTargetsDetailed(command: string, cwd?: string | nu
       for (let i = 1; i < tokens.length; i += 1) {
         const tok = tokens[i]!;
         if (tok === "-m" && tokens[i + 1]) {
-          add({ kind: "python-module", module: tokens[i + 1]! });
+          const moduleTarget = relocateManifest({ kind: "python-module", module: tokens[i + 1]! });
+          if (moduleTarget) add(moduleTarget);
           break;
         }
         if (tok.startsWith("-m") && tok.length > 2) {
-          add({ kind: "python-module", module: tok.slice(2) });
+          const moduleTarget = relocateManifest({ kind: "python-module", module: tok.slice(2) });
+          if (moduleTarget) add(moduleTarget);
           break;
         }
         if (INLINE_CODE_FLAGS.has(tok) || tok === "-") break;
@@ -1645,7 +1664,10 @@ export function extractCommandTargetsDetailed(command: string, cwd?: string | nu
       if (bin === "bun" && tokens[1] === "run" && tokens[2]) {
         const arg = tokens[2]!;
         if (arg.includes("/") || SCRIPT_EXT.test(arg)) addFile(arg);
-        else add({ kind: "package-script", name: arg });
+        else {
+          const scriptTarget = relocateManifest({ kind: "package-script", name: arg });
+          if (scriptTarget) add(scriptTarget);
+        }
         continue;
       }
       for (let i = 1; i < tokens.length; i += 1) {
@@ -1676,11 +1698,16 @@ export function extractCommandTargetsDetailed(command: string, cwd?: string | nu
       if (!sub || sub.startsWith("-")) continue;
       if (sub === "run" || sub === "run-script") {
         const name = tokens.slice(2).find((tok) => !tok.startsWith("-"));
-        if (name) add({ kind: "package-script", name });
+        if (name) {
+          const scriptTarget = relocateManifest({ kind: "package-script", name });
+          if (scriptTarget) add(scriptTarget);
+        }
       } else if (sub === "test" || sub === "start" || sub === "stop" || sub === "restart") {
-        add({ kind: "package-script", name: sub });
+        const scriptTarget = relocateManifest({ kind: "package-script", name: sub });
+        if (scriptTarget) add(scriptTarget);
       } else if ((bin === "pnpm" || bin === "yarn") && !["install", "add", "remove", "up", "update", "upgrade", "dlx", "init", "info", "list", "why", "audit", "outdated", "publish", "pack", "login", "whoami", "config", "store", "cache"].includes(sub)) {
-        add({ kind: "package-script", name: sub });
+        const scriptTarget = relocateManifest({ kind: "package-script", name: sub });
+        if (scriptTarget) add(scriptTarget);
       }
       continue;
     }
@@ -1697,13 +1724,15 @@ export function extractCommandTargetsDetailed(command: string, cwd?: string | nu
         targetName = tok;
         break;
       }
-      add({ kind: "make-target", name: targetName });
+      const mkTarget = relocateManifest({ kind: "make-target", name: targetName });
+      if (mkTarget) add(mkTarget);
       continue;
     }
 
     if (bin === "just") {
       const recipe = tokens.slice(1).find((tok) => !tok.startsWith("-") && !tok.includes("=")) ?? null;
-      add({ kind: "just-recipe", name: recipe });
+      const recipeTarget = relocateManifest({ kind: "just-recipe", name: recipe });
+      if (recipeTarget) add(recipeTarget);
       continue;
     }
 

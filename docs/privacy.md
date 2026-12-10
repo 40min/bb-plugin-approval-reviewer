@@ -35,9 +35,11 @@ not isolate Codex or defend the BB management API against a malicious worker.
   `python`/`python -m`, node and other script runners including executable preload
   files (`--require`, `-r`, `--import`, `--loader`, space and `=value` forms),
   package scripts, `make` targets and `just` recipes. At most 3 scripts are read;
-  a fourth target is reported and asks. Relative targets are resolved against a
-  plain `cd <directory> &&` earlier in the same command; when that effective
-  location cannot be established, the inspection is incomplete and asks. A make or
+  a fourth target is reported and asks. Relative targets — and the package
+  scripts, make targets, just recipes and python modules they name — are
+  resolved against a plain `cd <directory> &&` earlier in the same command;
+  when that effective location cannot be established (including `cd -`), the
+  inspection is incomplete and asks. A make or
   just recipe cut at the 40-line bound is marked, not silently cut, and counts as
   incomplete. Missing, blocked, truncated or redacted material script information
   must not auto-allow through the model, the pre-screen or a same-request shortcut.

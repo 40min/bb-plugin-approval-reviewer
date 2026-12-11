@@ -25,6 +25,7 @@ import {
   cooldownKey,
   DECISION_PRESETS,
   extractCommandTargets,
+  extractCommandTargetsDetailed,
   extractJustRecipe,
   extractMakefileTarget,
   extractPackageScript,
@@ -37,6 +38,7 @@ import {
   pythonModuleCandidates,
   readNeedsHuman,
   resolveInspectPath,
+  RECIPE_TRUNCATED_MARK,
   reviewerTargetKey,
   shouldKeepInterruptedWarm,
   truncateInspectedContent,
@@ -1360,15 +1362,17 @@ export default async function plugin(bb: BbPluginApi) {
     signal: AbortSignal,
   ): Promise<{ files: InspectedFile[]; incomplete: boolean }> {
     if (!request.command) return { files: [], incomplete: false };
-    const targets = extractCommandTargets(request.command);
-    if (targets.length === 0) return { files: [], incomplete: false };
+    const { targets, dropped, unresolvedRelative, unsupportedShell } = extractCommandTargetsDetailed(request.command, request.cwd);
+    if (targets.length === 0 && !dropped && !unresolvedRelative && !unsupportedShell) return { files: [], incomplete: false };
     if (!env.rootPath) return { files: [], incomplete: true };
     const startedAt = Date.now();
     const files: InspectedFile[] = [];
     const seenLabels = new Set<string>();
     const skipped: string[] = [];
     let totalChars = 0;
-    let incomplete = false;
+    // Dropped targets (over the read bound) and relative targets whose
+    // directory a preceding `cd` obscured make the inspection incomplete.
+    let incomplete = dropped || unresolvedRelative || Boolean(unsupportedShell);
 
     const addFile = (file: InspectedFile) => {
       if (seenLabels.has(file.label)) {
@@ -1387,8 +1391,8 @@ export default async function plugin(bb: BbPluginApi) {
       files.push({ ...file, content, truncated: file.truncated || truncated });
     };
 
-    const tryReadFile = async (rawPath: string, note?: string) => {
-      const res = await readSafeFile(env, rawPath, { cwd: request.cwd, allowTmp: true, signal });
+    const tryReadFile = async (rawPath: string, note?: string, cwd?: string | null) => {
+      const res = await readSafeFile(env, rawPath, { cwd: cwd ?? request.cwd, allowTmp: true, signal });
       if (res.status === "ok") {
         addFile({ ...res.file, ...(note ? { note: res.file.note ? `${note}; ${res.file.note}` : note } : {}) });
         return true;
@@ -1397,9 +1401,11 @@ export default async function plugin(bb: BbPluginApi) {
       return false;
     };
 
-    const tryReadRawText = async (candidates: readonly string[]) => {
+    const tryReadRawText = async (candidates: readonly string[], directory?: string) => {
       for (const candidate of candidates) {
-        const res = await readSafeFile(env, candidate, { cwd: request.cwd, allowTmp: false, maxChars: 64_000, signal });
+        // A `cd` moved the manifest outside the workspace when its directory
+        // is outside: the read follows the effective location, not the request's cwd.
+        const res = await readSafeFile(env, candidate, { cwd: directory ?? request.cwd, allowTmp: Boolean(directory), maxChars: 64_000, signal });
         if (res.status === "ok") {
           incomplete ||= Boolean(res.file.truncated || res.file.materialHidden);
           return res.file;
@@ -1415,28 +1421,29 @@ export default async function plugin(bb: BbPluginApi) {
       } else if (target.kind === "python-module") {
         let found = false;
         for (const candidate of pythonModuleCandidates(target.module)) {
-          if (await tryReadFile(candidate, `python -m ${target.module}`)) { found = true; break; }
+          if (await tryReadFile(candidate, `python -m ${target.module}`, target.directory)) { found = true; break; }
         }
         incomplete ||= !found;
       } else if (target.kind === "package-script") {
-        const pkg = await tryReadRawText(["package.json"]);
+        const pkg = await tryReadRawText(["package.json"], target.directory);
         const scriptCmd = pkg ? extractPackageScript(pkg.content, target.name) : null;
         if (scriptCmd) {
           addFile({ label: pkg!.label, note: `script "${target.name}"`, content: scriptCmd });
           // Resolve 1 nested script file if package.json runs e.g. `node scripts/deploy.mjs`.
-          const nestedTargets = extractCommandTargets(scriptCmd);
-          // Keep the existing single nested-script bound; uninspected targets
-          // make this request incomplete rather than adding recursive reads.
-          incomplete ||= nestedTargets.length > 1;
-          for (const nested of nestedTargets) {
-            if (nested.kind === "file") {
-              if (!await tryReadFile(nested.path, `from script "${target.name}"`)) incomplete = true;
+          const nested = extractCommandTargetsDetailed(scriptCmd, target.directory);
+          // Keep the existing single nested-script bound; dropped or relative
+          // targets an obscured `cd` leaves unresolved make this request
+          // incomplete rather than adding recursive reads.
+          incomplete ||= nested.targets.length > 1 || nested.dropped || nested.unresolvedRelative || Boolean(nested.unsupportedShell);
+          for (const nestedTarget of nested.targets) {
+            if (nestedTarget.kind === "file") {
+              if (!await tryReadFile(nestedTarget.path, `from script "${target.name}"`, target.directory)) incomplete = true;
               break;
             }
-            if (nested.kind === "python-module") {
+            if (nestedTarget.kind === "python-module") {
               let found = false;
-              for (const candidate of pythonModuleCandidates(nested.module)) {
-                if (await tryReadFile(candidate, `from script "${target.name}"`)) { found = true; break; }
+              for (const candidate of pythonModuleCandidates(nestedTarget.module)) {
+                if (await tryReadFile(candidate, `from script "${target.name}"`, nestedTarget.directory ?? target.directory)) { found = true; break; }
               }
               incomplete ||= !found;
               break;
@@ -1445,19 +1452,24 @@ export default async function plugin(bb: BbPluginApi) {
           }
         } else incomplete = true;
       } else if (target.kind === "make-target") {
-        const mk = await tryReadRawText(["Makefile", "makefile", "GNUmakefile"]);
+        const mk = await tryReadRawText(["Makefile", "makefile", "GNUmakefile"], target.directory);
         const recipe = mk ? extractMakefileTarget(mk.content, target.name) : null;
         if (recipe) {
           addFile({ label: mk!.label, note: target.name ? `target "${target.name}"` : "default target", content: recipe });
-          incomplete ||= extractCommandTargets(recipe).length > 0;
+          // A recipe cut at the line bound or running other commands is not fully inspected.
+          const recipeRuns = extractCommandTargetsDetailed(recipe, target.directory);
+          incomplete ||= recipe.includes(RECIPE_TRUNCATED_MARK)
+            || recipeRuns.targets.length > 0 || recipeRuns.dropped || recipeRuns.unresolvedRelative || Boolean(recipeRuns.unsupportedShell);
         }
         else incomplete = true;
       } else if (target.kind === "just-recipe") {
-        const jf = await tryReadRawText(["justfile", "Justfile"]);
+        const jf = await tryReadRawText(["justfile", "Justfile"], target.directory);
         const recipe = jf ? extractJustRecipe(jf.content, target.name) : null;
         if (recipe) {
           addFile({ label: jf!.label, note: target.name ? `recipe "${target.name}"` : "default recipe", content: recipe });
-          incomplete ||= extractCommandTargets(recipe).length > 0;
+          const recipeRuns = extractCommandTargetsDetailed(recipe, target.directory);
+          incomplete ||= recipe.includes(RECIPE_TRUNCATED_MARK)
+            || recipeRuns.targets.length > 0 || recipeRuns.dropped || recipeRuns.unresolvedRelative || Boolean(recipeRuns.unsupportedShell);
         }
         else incomplete = true;
       }
@@ -2374,7 +2386,12 @@ export default async function plugin(bb: BbPluginApi) {
     const envInfo = reviewed.environmentId ? await getEnvironmentInfo(reviewed.environmentId) : { hostId: null, rootPath: null };
     const inspectMode = config.scriptInspect.mode;
     const preScreenPolicy = config.scriptInspect.preScreen;
-    const hasScriptTargets = request.command ? extractCommandTargets(request.command).length > 0 : false;
+    // Dropped targets or a relative target an obscured `cd` leaves unresolved
+    // also mean the command runs scripts whose content was not inspected.
+    const extraction = request.command ? extractCommandTargetsDetailed(request.command, request.cwd) : null;
+    const hasScriptTargets = Boolean(
+      extraction && (extraction.targets.length > 0 || extraction.dropped || extraction.unresolvedRelative || extraction.unsupportedShell),
+    );
     const inspection = inspectMode === "off"
       ? { files: [], incomplete: hasScriptTargets }
       : await preFetchCommandFiles(request, envInfo, trace, signal);

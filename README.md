@@ -20,6 +20,14 @@ reviewer settles it the way Claude Code and Codex Auto do:
    that hide execution (`$(...)`, backticks, `eval`) or write a file (`>`, `--output`)
    need an exact rule (`2>&1` and `>/dev/null` are fine).
 
+   Literal `sh`, `bash`, `zsh` and `dash` bodies (`-c`, `-lc` or `-cl`,
+   including standard absolute shell paths) use the same parsing for rules and
+   script inspection. For `/bin/bash -lc 'git status --short'`,
+   `command(git status)` covers the inner command. A rule-based allow must cover
+   every inner command; deny and deny-unless-I-ask rules also see nested bodies.
+   Dynamic bodies, extra arguments/options and unsupported syntax stay with you
+   unless an exact always-allow rule names the original command; deny rules
+   still take precedence.
 2. **Model.** A second model judges the request against your latest message:
    routine reversible work is allowed, destructive or unrequested work is
    denied, unclear work is left to you. Pick the model in the plugin's
@@ -58,9 +66,21 @@ reviewer settles it the way Claude Code and Codex Auto do:
     your always-allow rules is still allowed immediately. Agent text and command
     output are left out, so they cannot talk the reviewer into anything. When a
    command invokes a local script (`python`, `node`, `bash`, `./script.sh`,
-   `python -m pkg.mod`, `npm run`, `make`, `just`), the plugin automatically
+   `python -m pkg.mod`, `npm run`, `make`, `just`, and node preload files
+   `--require`/`-r`/`--import`/`--loader`), the plugin automatically
    pre-fetches its source (strictly filtered — no `.env`, keys, secrets or
-   binaries) as untrusted data, and allows the reviewer at most one controlled
+   binaries) as untrusted data — at most 3 scripts, and the inspection covers
+   these command forms only. Relative targets — and the package scripts, make
+   targets, just recipes and python modules they name — are resolved against a
+   plain `cd <directory> &&` earlier in the same command, so the script is read
+   where it will actually run. A child shell inherits that directory, but its
+   own `cd` affects only its body, not following parent-shell targets. When
+   that location cannot be established (including `cd -`), the request is left
+   to you. So is a command whose scripts
+   cannot all be read completely
+   (a fourth script, a missing or blocked file, a make or just recipe cut at
+   the 40-line bound, materially hidden content). The plugin also allows the
+   reviewer at most one controlled
    `inspect` round to read up to 3 imported workspace files without giving the
    model direct shell or filesystem tools. It also
    sees up to five earlier decisions in the thread on the same program or tool.
